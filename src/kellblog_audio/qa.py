@@ -300,7 +300,7 @@ def qa_post_audio(
         transcript,
         duration_sec=post.duration_sec,
         intro_text=intro,
-        outro_text=SPOKEN_OUTRO,
+        outro_text=SPOKEN_OUTRO or None,
     )
     report_path = output_dir / f"{slug}.qa.json"
     report_path.write_text(json.dumps(asdict(result), indent=2), encoding="utf-8")

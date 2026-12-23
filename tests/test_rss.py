@@ -36,8 +36,11 @@ def test_build_feed_contains_itunes_season():
             audio_path="output/audio/2024/test-post.mp3",
         )
         xml = build_feed(cat, local_audio=True)
-        assert "<title>Kellblog Audio (Dave Kellogg)</title>" in xml
-        assert xml.count("AI-narrated") == 2  # once each in description and itunes:summary
+        assert "<title>Kellblog Audio (AI-Narrated)</title>" in xml
+        desc = ET.fromstring(xml).findtext("./channel/description") or ""
+        assert "Grant Duncan uses an AI voice" in desc
+        assert "thisisgrant.com" in desc
+        assert xml.count("Grant Duncan uses an AI voice") == 2  # description and itunes:summary
         assert 'itunes:image href="https://kellblog.thisisgrant.com/show-artwork-2026-11.png"' in xml
         assert "itunes:season" in xml or "season" in xml.lower()
         assert "Test Post" in xml

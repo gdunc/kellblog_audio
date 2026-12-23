@@ -79,7 +79,7 @@ R2_ENDPOINT = os.environ.get(
     f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com" if R2_ACCOUNT_ID else "",
 )
 
-SHOW_TITLE = "Kellblog Audio (Dave Kellogg)"
+SHOW_TITLE = "Kellblog Audio (AI-Narrated)"
 SHOW_SUBTITLE = "Dave Kellogg on Enterprise Software Startups (AI-narrated)"
 SHOW_AUTHOR = "Dave Kellogg"
 SHOW_OWNER_NAME = "Grant Duncan"

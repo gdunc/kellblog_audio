@@ -141,6 +141,7 @@ Repository variable: `KELLBLOG_AUDIO_PUBLIC_URL` (optional).
 |---------|-------------|
 | `kellblog-audio ingest` | Sync sitemap + fetch posts |
 | `kellblog-audio synthesize --pending` | TTS for new/stale posts |
+| `kellblog-audio preview --slug <slug>` | Synthesize one local preview without changing archive audio or catalog state |
 | `kellblog-audio publish` | Upload QA-cleared MP3s + feed to R2 |
 | `kellblog-audio publish --local-only` | Write `output/feeds/feed.xml` only |
 | `kellblog-audio publish --skip-audio` | Refresh feed only from catalog metadata |
@@ -156,8 +157,8 @@ Repository variable: `KELLBLOG_AUDIO_PUBLIC_URL` (optional).
 
 - **Title:** blog post title (verbatim)
 - **Description:** Ghost RSS excerpt + link to original + attribution footer
-- **Intro (spoken):** “This is a Kellblog post from {date}, titled {title}.”
-- **Outro (spoken):** “This audio version was created by Grant Duncan and AI, with permission from Dave.”
+- **Intro (spoken):** “Dave Kellogg wrote this post titled {title}. Grant Duncan produced this audio edition with Dave’s permission. The voice you’re hearing is AI-generated.”
+- **Outro (spoken):** none
 - **Show notes footer:** includes [thisisgrant.com](https://thisisgrant.com)
 
 ## Voice cloning later

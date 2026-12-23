@@ -48,7 +48,7 @@ from kellblog_audio.qa import (
     waive_qa_report,
 )
 from kellblog_audio.review_html import collect_review_items, write_review_page
-from kellblog_audio.synthesize import synthesize_batch
+from kellblog_audio.synthesize import synthesize_batch, synthesize_preview
 from kellblog_audio.tts import list_available_providers
 
 app = typer.Typer(
@@ -195,6 +195,18 @@ def synthesize(
         progress=console.print,
     )
     console.print(f"Done: {ok} ok, {err} errors (provider={provider or TTS_PROVIDER})")
+
+
+@app.command()
+def preview(
+    slug: str = typer.Option(..., "--slug", "-s", help="Single post slug"),
+    provider: Optional[str] = typer.Option(
+        None, "--provider", "-p", help="chatterbox | piper | styletts2"
+    ),
+) -> None:
+    """Synthesize one local preview without replacing archive audio or catalog state."""
+    path = synthesize_preview(_catalog(), slug, provider_name=provider)
+    console.print(f"Wrote preview: {path}")
 
 
 @app.command()

@@ -33,7 +33,13 @@ def _handle_stop_signal(signum: int, _frame: object) -> None:
 signal.signal(signal.SIGTERM, _handle_stop_signal)
 
 from kellblog_audio.catalog import Catalog
-from kellblog_audio.config import AUDIO_DIR, DATA_DIR, MAX_AUDIO_BODY_WPM, get_settings
+from kellblog_audio.config import (
+    AUDIO_DIR,
+    DATA_DIR,
+    MAX_AUDIO_BODY_WPM,
+    OUTPUT_DIR,
+    get_settings,
+)
 from kellblog_audio.distributed_backfill import (
     ShardManifest,
     ShardManifestItem,
@@ -58,6 +64,10 @@ OUTRO_CACHE_DIR = DATA_DIR / "tts_cache"
 
 def audio_output_path(year: int, slug: str) -> Path:
     return AUDIO_DIR / str(year) / f"{slug}.mp3"
+
+
+def preview_output_path(year: int, slug: str) -> Path:
+    return OUTPUT_DIR / "previews" / str(year) / f"{slug}.mp3"
 
 
 def shard_index_for(slug: str, shard_count: int) -> int:
@@ -171,14 +181,21 @@ def synthesize_post(
     *,
     force: bool = False,
     provider: TTSProvider | None = None,
+    output_path: Path | None = None,
+    update_catalog: bool = True,
 ) -> Path | None:
     post = catalog.get(slug)
     if not post or not post.text:
         raise ValueError(f"Post {slug} not ingested or has no text")
     if post.audio_status == "skip":
         return None
-    out_path = audio_output_path(post.year or 1970, slug)
-    if out_path.exists() and post.audio_status == "done" and not force:
+    out_path = output_path or audio_output_path(post.year or 1970, slug)
+    if (
+        output_path is None
+        and out_path.exists()
+        and post.audio_status == "done"
+        and not force
+    ):
         return out_path
 
     if provider is None:
@@ -189,14 +206,17 @@ def synthesize_post(
         tmp_path = Path(tmp)
         intro_wav = tmp_path / "intro.wav"
         body_wav = tmp_path / "body.wav"
-        outro_wav = tmp_path / "outro.wav"
-
         synthesize_text_to_wav(provider, intro, intro_wav)
         synthesize_text_to_wav(provider, post.text, body_wav)
-        synthesize_outro_to_wav(provider, outro_wav)
+
+        audio_parts = [intro_wav, body_wav]
+        if SPOKEN_OUTRO:
+            outro_wav = tmp_path / "outro.wav"
+            synthesize_outro_to_wav(provider, outro_wav)
+            audio_parts.append(outro_wav)
 
         duration = merge_audio_parts(
-            [intro_wav, body_wav, outro_wav],
+            audio_parts,
             out_path,
             title=post.title or slug,
             track=post.episode_in_season,
@@ -207,15 +227,44 @@ def synthesize_post(
             out_path.unlink(missing_ok=True)
             raise
 
-    catalog.update_post(
-        slug,
-        audio_path=str(out_path.relative_to(get_settings().root)),
-        audio_bytes=out_path.stat().st_size,
-        audio_status="done",
-        audio_error=None,
-        duration_sec=duration,
-    )
+    if update_catalog:
+        catalog.update_post(
+            slug,
+            audio_path=str(out_path.relative_to(get_settings().root)),
+            audio_bytes=out_path.stat().st_size,
+            audio_status="done",
+            audio_error=None,
+            duration_sec=duration,
+        )
     return out_path
+
+
+def synthesize_preview(
+    catalog: Catalog,
+    slug: str,
+    provider_name: str | None = None,
+    *,
+    provider: TTSProvider | None = None,
+) -> Path:
+    """Render one episode to output/previews without changing catalog state."""
+    post = catalog.get(slug)
+    if not post:
+        raise ValueError(f"Post {slug} not ingested")
+    if post.year is None:
+        raise ValueError(f"Post {slug} has no publication year")
+    out_path = preview_output_path(post.year, slug)
+    result = synthesize_post(
+        catalog,
+        slug,
+        provider_name,
+        force=True,
+        provider=provider,
+        output_path=out_path,
+        update_catalog=False,
+    )
+    if result is None:
+        raise ValueError(f"Post {slug} is skipped and cannot be previewed")
+    return result
 
 
 def synthesize_batch(

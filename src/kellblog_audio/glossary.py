@@ -123,7 +123,7 @@ PRONUNCIATIONS: list[tuple[str, str]] = [
     ("CXO", "C X O"),
     ("EII", "E I I"),
     ("BI", "B I"),
-    ("CAC", "C A C"),
+    ("CAC", "cack"),
     ("NRR", "N R R"),
     ("ATR", "A T R"),
     ("EPM", "E P M"),

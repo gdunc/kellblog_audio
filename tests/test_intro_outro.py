@@ -8,9 +8,11 @@ from kellblog_audio.intro_outro import (
 
 def test_spoken_intro():
     s = spoken_intro("Hello World", "2024-11-05T12:00:00.000Z")
-    assert "November 5, 2024" in s
-    assert "Hello World" in s
-    assert "Dave Kellogg post" in s
+    assert s == (
+        "Dave Kellogg wrote this post titled Hello World. "
+        "Grant Duncan produced this audio edition with Dave’s permission. "
+        "The voice you’re hearing is AI-generated."
+    )
 
 
 def test_attribution_in_description():
@@ -21,6 +23,5 @@ def test_attribution_in_description():
 
 
 def test_spoken_outro():
-    assert "Grant Duncan" in SPOKEN_OUTRO
-    assert "thisisgrant.com" not in SPOKEN_OUTRO
+    assert SPOKEN_OUTRO == ""
     assert "thisisgrant.com" in ATTRIBUTION_PLAIN

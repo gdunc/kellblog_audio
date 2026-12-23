@@ -4,10 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
-# Spoken outro (audio)
-SPOKEN_OUTRO = (
-    "This audio version was created by Grant Duncan and AI, with permission from Dave."
-)
+# Spoken outro (audio). An empty line omits the outro from generated episodes.
+SPOKEN_OUTRO = ""
 
 # RSS / show notes footer (HTML)
 ATTRIBUTION_HTML = (
@@ -21,10 +19,14 @@ ATTRIBUTION_PLAIN = (
     "with permission from Dave. Grant can be found at thisisgrant.com."
 )
 
-SHOW_DESCRIPTION_HTML = f"""<p>Dave Kellogg on enterprise software startups: AI-narrated audio editions \
-of posts from <a href="https://www.kellblog.com">Kellblog</a>, his long-running blog on SaaS strategy, \
-go-to-market, metrics, and leadership.</p>
-{ATTRIBUTION_HTML}"""
+SHOW_DESCRIPTION_HTML = """<p>Grant Duncan uses an AI voice to read Dave Kellogg's public Kellblog posts \
+with Dave's permission.</p>
+<p>The Kellblog is Dave Kellogg's blog on enterprise software startups. He's an independent consultant, \
+EIR at Balderton Capital, and startup advisor. He brings an uncommon perspective to enterprise software, \
+having more than ten years of experience in each of the CEO, CMO, and independent director roles in \
+companies from zero to over $1B in revenues.</p>
+<p>Dave can be found at <a href="https://www.kellblog.com">kellblog.com</a>, and Grant can be found at \
+<a href="https://thisisgrant.com">thisisgrant.com</a>.</p>"""
 
 
 def format_long_date(iso_date: str) -> str:
@@ -34,8 +36,11 @@ def format_long_date(iso_date: str) -> str:
 
 
 def spoken_intro(title: str, published_at: str) -> str:
-    long_date = format_long_date(published_at)
-    return f"This is an audio version of a Dave Kellogg post from {long_date}, titled {title}."
+    return (
+        f"Dave Kellogg wrote this post titled {title}. "
+        "Grant Duncan produced this audio edition with Dave’s permission. "
+        "The voice you’re hearing is AI-generated."
+    )
 
 
 def build_episode_description_html(

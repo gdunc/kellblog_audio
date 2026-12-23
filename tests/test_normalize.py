@@ -10,6 +10,12 @@ def test_glossary_saas():
     assert "sass" in apply_glossary("Our SaaS product")
 
 
+def test_glossary_leaves_often_as_standard_text():
+    assert apply_glossary(
+        "A rolling ratio is often a much better metric, but often varies."
+    ) == "A rolling ratio is often a much better metric, but often varies."
+
+
 def test_glossary_technical_acronyms():
     spoken = apply_glossary("XML, XQuery, DBMS, RDBMS, OLAP, RFID")
 
@@ -19,6 +25,11 @@ def test_glossary_technical_acronyms():
     assert "R D B M S" in spoken
     assert "O L A P" in spoken
     assert "R F I D" in spoken
+
+
+def test_cac_is_spoken_as_cack():
+    assert apply_glossary("CAC") == "cack"
+    assert apply_glossary("LTV:CAC") == "L T V:cack"
 
 
 def test_glossary_plural_acronyms():
@@ -275,7 +286,7 @@ def test_clean_for_tts_verbalizes_audio_symbols_and_shorthand():
     assert "E V slash N T M" in cleaned
     assert "sales slash marketing" in cleaned
     assert "and or" in cleaned
-    assert "L T V slash C A C" in cleaned
+    assert "L T V slash cack" in cleaned
     assert "&" not in cleaned
     assert "@" not in cleaned
     assert "$" not in cleaned

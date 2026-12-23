@@ -29,6 +29,63 @@ def test_validate_audio_duration_allows_reasonable_render():
     synth.validate_audio_duration(post, duration_sec=480)
 
 
+def test_synthesize_preview_writes_separate_file_without_catalog_changes(
+    tmp_path, monkeypatch
+):
+    post = PostRow(
+        slug="pilot",
+        url="https://example.com/pilot",
+        title="Pilot Episode",
+        published_at="2026-07-26T00:00:00Z",
+        year=2026,
+        text="Episode body text.",
+        word_count=3,
+        audio_status="done",
+        audio_path="output/audio/2026/pilot.mp3",
+    )
+
+    class FakeCatalog:
+        def get(self, slug):
+            return post if slug == post.slug else None
+
+        def update_post(self, *_args, **_kwargs):
+            raise AssertionError("preview must not change catalog state")
+
+    output_dir = tmp_path / "output"
+    audio_dir = output_dir / "audio" / "2026"
+    audio_dir.mkdir(parents=True)
+    archive_audio = audio_dir / "pilot.mp3"
+    archive_audio.write_bytes(b"original archive audio")
+
+    generated_text: list[str] = []
+
+    def fake_synthesize_text(_provider, text, out_wav):
+        generated_text.append(text)
+        out_wav.write_bytes(b"wav")
+
+    def fake_merge_audio_parts(parts, out_mp3, **_kwargs):
+        assert len(parts) == 2  # intro and body; the spoken outro is omitted
+        out_mp3.parent.mkdir(parents=True, exist_ok=True)
+        out_mp3.write_bytes(b"preview audio")
+        return 120
+
+    monkeypatch.setattr(synth, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(synth, "synthesize_text_to_wav", fake_synthesize_text)
+    monkeypatch.setattr(synth, "merge_audio_parts", fake_merge_audio_parts)
+
+    preview_path = synth.synthesize_preview(FakeCatalog(), "pilot", provider=object())
+
+    assert preview_path == output_dir / "previews" / "2026" / "pilot.mp3"
+    assert preview_path.read_bytes() == b"preview audio"
+    assert archive_audio.read_bytes() == b"original archive audio"
+    assert generated_text == [
+        "Dave Kellogg wrote this post titled Pilot Episode. "
+        "Grant Duncan produced this audio edition with Dave’s permission. "
+        "The voice you’re hearing is AI-generated.",
+        "Episode body text.",
+    ]
+
+
 def test_synthesize_batch_stops_on_first_qa_failure(monkeypatch):
     posts = [
         PostRow(slug="first", url="https://example.com/first", text="First"),
