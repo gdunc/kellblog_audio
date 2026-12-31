@@ -161,9 +161,18 @@ Repository variable: `KELLBLOG_AUDIO_PUBLIC_URL` (optional).
 - **Outro (spoken):** none
 - **Show notes footer:** includes [thisisgrant.com](https://thisisgrant.com)
 
-## Voice cloning later
+## Voice cloning
 
-Set `KELLBLOG_TTS_PROVIDER=chatterbox` and provide a reference WAV in config (see `tts.py`). Re-synthesize with `kellblog-audio synthesize --force`. No RSS schema changes.
+Chatterbox picks its voice from a reference clip. Set `KELLBLOG_TTS_PROVIDER=chatterbox` and point `KELLBLOG_CHATTERBOX_VOICE_WAV` at a local WAV or an HTTP(S) URL (empty = built-in voice). URLs are downloaded once into `data/reference_voices/`.
+
+Example — LJSpeech 00001.wav (public domain, female reader; also used by StyleTTS2 demo variants):
+
+```bash
+export KELLBLOG_CHATTERBOX_VOICE_WAV=https://styletts2.github.io/wavs/LJSpeech/OOD/GT/00001.wav
+uv run kellblog-audio synthesize --force   # or --slug <slug> for a quick A/B
+```
+
+Re-synthesize with `kellblog-audio synthesize --force`. No RSS schema changes. You can A/B built-in vs cloned voices with `uv run kellblog-audio bakeoff`.
 
 ## Hosting cost
 

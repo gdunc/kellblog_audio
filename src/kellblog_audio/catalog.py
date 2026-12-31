@@ -56,6 +56,8 @@ POSTS_ADDITIONAL_COLUMNS = {
     # When a once-paywalled post became free; used as the feed pubDate so listeners
     # see it as a new episode. NULL for posts that were never paywalled.
     "released_at": "TEXT",
+    # config.VOICE_PROFILE used for the current audio; NULL = original built-in voice.
+    "voice_profile": "TEXT",
 }
 
 # Footer the site added to paywalled previews before ingest learned to strip it.
@@ -96,6 +98,7 @@ class PostRow:
     ingested_lastmod: str | None = None
     paywalled: int | None = None
     released_at: str | None = None
+    voice_profile: str | None = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> PostRow:

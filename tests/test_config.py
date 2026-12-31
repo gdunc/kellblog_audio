@@ -24,10 +24,10 @@ def test_chatterbox_cfg_weight_defaults_to_standard_locally(monkeypatch):
     assert config.CHATTERBOX_CFG_WEIGHT == 0.5
 
 
-def test_chatterbox_cfg_weight_uses_lighter_github_actions_default(monkeypatch):
+def test_chatterbox_cfg_weight_is_the_same_on_github_actions(monkeypatch):
     config = _reload_config(monkeypatch, github_actions="true", cfg_weight=None)
 
-    assert config.CHATTERBOX_CFG_WEIGHT == 0.35
+    assert config.CHATTERBOX_CFG_WEIGHT == 0.5
 
 
 def test_chatterbox_cfg_weight_env_override_wins(monkeypatch):

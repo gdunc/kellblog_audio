@@ -20,6 +20,8 @@ from kellblog_audio.config import (
     MAX_CHUNK_CHARS,
     PIPER_VOICE,
     PIPER_VOICES_DIR,
+    CHATTERBOX_VOICE_WAV,
+    REFERENCE_VOICES_DIR,
     ROOT,
     TTS_PROVIDER,
 )
@@ -62,6 +64,34 @@ class TTSProvider(ABC):
         pass
 
 
+def _resolve_reference_voice(ref: str | None) -> Path | None:
+    """Resolve a reference voice source (local path or URL) to a local file path.
+
+    Returns None when no reference is configured (Chatterbox built-in voice).
+    URLs are downloaded once into REFERENCE_VOICES_DIR and cached by content hash.
+    """
+    if not ref:
+        return None
+    ref = ref.strip()
+    if not ref:
+        return None
+    if ref.startswith(("http://", "https://")):
+        import hashlib
+        import urllib.request
+
+        REFERENCE_VOICES_DIR.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(ref.encode("utf-8")).hexdigest()[:12]
+        fname = ref.rstrip("/").rsplit("/", 1)[-1] or "reference.wav"
+        dest = REFERENCE_VOICES_DIR / f"{digest}-{fname}"
+        if not dest.exists():
+            urllib.request.urlretrieve(ref, dest)
+        return dest
+    path = Path(ref).expanduser()
+    if not path.is_file():
+        raise RuntimeError(f"Chatterbox reference voice not found: {path}")
+    return path
+
+
 class ChatterboxProvider(TTSProvider):
     name = "chatterbox"
 
@@ -70,12 +100,26 @@ class ChatterboxProvider(TTSProvider):
         exaggeration: float = CHATTERBOX_EXAGGERATION,
         device: str = CHATTERBOX_DEVICE,
         cfg_weight: float = CHATTERBOX_CFG_WEIGHT,
+        reference_voice_url: str | None = None,
     ) -> None:
         self.exaggeration = exaggeration
         self.cfg_weight = cfg_weight
         self.device_preference = device
+        # Reference clip for voice cloning (path or URL); None = built-in voice.
+        # Kept as `reference_voice_url` so synthesize.py's provider cache key and
+        # manifest metadata pick it up automatically (same attr as StyleTTS2).
+        self.reference_voice_url = reference_voice_url
+        self._reference_path: Path | None = None
+        self._reference_resolved = False
         self._device: str | None = None
         self._model = None
+
+    def _get_reference_path(self) -> Path | None:
+        """Lazily resolve the reference clip (avoids network/disk access at construction)."""
+        if not self._reference_resolved:
+            self._reference_resolved = True
+            self._reference_path = _resolve_reference_voice(self.reference_voice_url)
+        return self._reference_path
 
     def _check_deps(self) -> None:
         import chatterbox  # noqa: F401
@@ -117,11 +161,15 @@ class ChatterboxProvider(TTSProvider):
         # cfg_weight=0.0 skips the doubled-batch CFG pass in T3, halving memory and compute
         # per autoregressive step — critical for long posts on MPS where heap pressure
         # causes severe slowdowns (~150x) when Metal runs out of contiguous pages.
+        ref_path = self._get_reference_path()
         with torch.inference_mode():
             wav = model.generate(
                 text,
                 exaggeration=self.exaggeration,
                 cfg_weight=self.cfg_weight,
+                # Voice cloning: passing a reference clip replaces the built-in
+                # voice conditionals with ones derived from the reference speaker.
+                audio_prompt_path=str(ref_path) if ref_path else None,
             )
         out_wav.parent.mkdir(parents=True, exist_ok=True)
         torchaudio.save(str(out_wav), wav.cpu(), model.sr)
@@ -218,7 +266,14 @@ def _make_provider(provider_name: str, **kwargs) -> TTSProvider:
         ex = kwargs.get("exaggeration", CHATTERBOX_EXAGGERATION)
         device = kwargs.get("device", CHATTERBOX_DEVICE)
         cfg_weight = kwargs.get("cfg_weight", CHATTERBOX_CFG_WEIGHT)
-        return ChatterboxProvider(exaggeration=float(ex), device=device, cfg_weight=float(cfg_weight))
+        # Explicit None wins (bake-off built-ins), otherwise fall back to env.
+        ref = kwargs.get("reference_voice_url", CHATTERBOX_VOICE_WAV or None)
+        return ChatterboxProvider(
+            exaggeration=float(ex),
+            device=device,
+            cfg_weight=float(cfg_weight),
+            reference_voice_url=ref,
+        )
     if provider_name == "piper":
         return PiperProvider(voice=kwargs.get("voice", PIPER_VOICE))
     if provider_name == "styletts2":

@@ -28,9 +28,11 @@ def provider_for_variant(variant: BakeoffVariant):
     kwargs: dict = {}
     if variant.provider == "piper":
         kwargs["voice"] = variant.voice_id
-    elif variant.provider == "chatterbox" and variant.exaggeration is not None:
+    if variant.provider == "chatterbox" and variant.exaggeration is not None:
         kwargs["exaggeration"] = variant.exaggeration
-    elif variant.provider == "styletts2" and variant.reference_url:
+    if variant.provider in ("chatterbox", "styletts2"):
+        # Always pass (possibly None) so an env-var default can't leak into
+        # the built-in variants.
         kwargs["reference_voice_url"] = variant.reference_url
     return get_provider(variant.provider, **kwargs)
 
