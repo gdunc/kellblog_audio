@@ -9,7 +9,7 @@ import shutil
 import signal
 import tempfile
 import threading
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -58,7 +58,7 @@ from kellblog_audio.distributed_backfill import (
     shard_progress_key,
 )
 from kellblog_audio.intro_outro import SPOKEN_OUTRO, spoken_intro
-from kellblog_audio.publish import get_s3_client, upload_bytes, upload_file
+from kellblog_audio.publish import get_s3_client, upload_bytes
 from kellblog_audio.qa import qa_post_audio, queue_audio_rerun
 from kellblog_audio.tts import (
     ChunkResult,
@@ -569,6 +569,18 @@ def synthesize_preview(
     return result
 
 
+def _stop_check(max_minutes: float | None) -> Callable[[], bool]:
+    """True once SIGTERM arrives or the time budget is spent."""
+    import time
+
+    deadline = None if max_minutes is None else time.monotonic() + max_minutes * 60
+
+    def should_stop() -> bool:
+        return _stop_requested.is_set() or (deadline is not None and time.monotonic() >= deadline)
+
+    return should_stop
+
+
 def synthesize_batch(
     catalog: Catalog,
     *,
@@ -582,24 +594,25 @@ def synthesize_batch(
     shard_count: int | None = None,
     qa_first: int = 0,
     stop_on_qa_failure: bool = True,
-    run_id: str | None = None,
-    manifest_out: Path | None = None,
-    manifest_r2_key: str | None = None,
-    upload_r2: bool = False,
+    max_minutes: float | None = None,
+    r2_chunks: bool = False,
     progress: Callable[[str], None] | None = None,
 ) -> tuple[int, int]:
-    manifest_enabled = manifest_out is not None or manifest_r2_key is not None
-    if manifest_enabled and not run_id:
-        raise ValueError("run_id is required when writing shard manifests")
-    if manifest_enabled and (shard_index is None or shard_count is None):
-        raise ValueError("shard_index and shard_count are required when writing shard manifests")
-    if manifest_enabled and _stop_requested.is_set():
-        raise RuntimeError("Distributed synthesize stopped before completing the shard run")
+    """Synthesize matching posts into the local catalog (nightly and local runs).
+
+    With ``r2_chunks`` finished chunks are saved in R2, so an episode cut off by
+    ``max_minutes`` continues where it stopped on the next run.
+    """
+    from kellblog_audio import alerts
+    from kellblog_audio.chunk_store import SynthesisPaused
+    from kellblog_audio.distributed_backfill import R2ChunkStore, nightly_chunk_prefix
+    from kellblog_audio.qa import read_qa_report
 
     # Reset stop flag for this run (important when called multiple times in-process,
     # e.g. from the `status` command's interactive restart prompt). Clear before
     # startup so stop signals raised during model init are preserved.
     _stop_requested.clear()
+    should_stop = _stop_check(max_minutes)
 
     settings = get_settings()
     settings.ensure_dirs()
@@ -621,156 +634,36 @@ def synthesize_batch(
     if limit:
         posts = posts[:limit]
 
-    assigned_count = len(posts)
-
     # Build the model once and reuse it for the whole batch.
     provider = get_provider(provider_name)
-    s3_client = get_s3_client() if (upload_r2 or manifest_r2_key) else None
-    progress_enabled = (
-        s3_client is not None
-        and run_id is not None
-        and shard_index is not None
-        and shard_count is not None
-    )
-    progress_key = (
-        shard_progress_key(run_id, shard_index, shard_count)
-        if progress_enabled and run_id is not None and shard_index is not None and shard_count is not None
-        else None
-    )
-    checkpoint_key = (
-        shard_checkpoint_key(run_id, shard_index, shard_count)
-        if manifest_enabled
-        and s3_client is not None
-        and run_id is not None
-        and shard_index is not None
-        and shard_count is not None
-        else None
-    )
-    manifest_items: list[ShardManifestItem] = []
-    manifest_started_at = _now_iso() if manifest_enabled else None
+    s3_client = get_s3_client() if r2_chunks else None
 
     ok, err = 0, 0
-    invocation_ok, invocation_err = 0, 0
     qa_checked = 0
-    skipped = 0
-    processed_count = 0
-    last_slug: str | None = None
-    last_status: str | None = None
-    incomplete_reason: str | None = None
-
-    if manifest_enabled and checkpoint_key is not None:
-        checkpoint = read_shard_checkpoint(
-            run_id or "local",
-            shard_index or 0,
-            shard_count or 0,
-        )
-        if checkpoint is not None:
-            manifest_items = list(checkpoint.items)
-            manifest_started_at = checkpoint.started_at or manifest_started_at
-            if checkpoint.qa_checked is not None:
-                qa_checked = checkpoint.qa_checked
-            else:
-                qa_checked = min(qa_first, len(manifest_items))
-            checkpoint_counts = checkpoint.counts
-            ok = checkpoint_counts["done"]
-            err = checkpoint_counts["error"]
-            skipped = checkpoint_counts["skipped"]
-            processed_count = ok + err + skipped
-            if manifest_items:
-                last_slug = manifest_items[-1].slug
-                last_status = manifest_items[-1].status
-            completed_slugs = {item.slug for item in manifest_items}
-            posts = [post for post in posts if post.slug not in completed_slugs]
-            if processed_count > assigned_count:
-                raise ValueError(
-                    "checkpoint contains more processed items than the shard assignment"
-                )
-
-    def emit_progress(*, complete: bool = False, error: str | None = None) -> None:
-        if not progress_enabled or progress_key is None:
-            return
-        payload = _progress_payload(
-            run_id=run_id or "local",
-            shard_index=shard_index or 0,
-            shard_count=shard_count or 0,
-            assigned_count=assigned_count,
-            processed_count=processed_count,
-            done=ok,
-            errors=err,
-            skipped=skipped,
-            provider_name=getattr(provider, "name", provider_name),
-            started_at=manifest_started_at,
-            last_slug=last_slug,
-            last_status=last_status,
-            complete=complete,
-            error=error,
-        )
-        upload_bytes(s3_client, payload.encode("utf-8"), progress_key, "application/json")
-
-    def emit_checkpoint(*, complete: bool = False) -> None:
-        if not manifest_enabled or checkpoint_key is None:
-            return
-        checkpoint = ShardManifest(
-            run_id=run_id or "local",
-            shard_index=shard_index,
-            shard_count=shard_count,
-            provider=getattr(provider, "name", provider_name),
-            started_at=manifest_started_at,
-            finished_at=_now_iso() if complete else None,
-            qa_checked=qa_checked,
-            items=manifest_items,
-        )
-        upload_bytes(
-            s3_client,
-            checkpoint.to_json().encode("utf-8"),
-            checkpoint_key,
-            "application/json",
-        )
-
-    if progress_enabled:
-        emit_progress()
+    best_effort: list[str] = []
+    paused: str | None = None
 
     for post in posts:
-        if _stop_requested.is_set():
-            if progress:
-                if manifest_enabled:
-                    progress(
-                        f"[red]Stop signal received; aborting distributed shard run "
-                        f"without a manifest ({ok} ok, {err} err so far).[/red]"
-                    )
-                else:
-                    progress(
-                        f"[yellow]Stop signal received; exiting cleanly "
-                        f"({ok} ok, {err} err so far).[/yellow]"
-                    )
-            if manifest_enabled:
-                incomplete_reason = (
-                    "Distributed synthesize stopped before completing the shard run"
-                )
+        if should_stop():
+            paused = post.slug
             break
+        store = (
+            R2ChunkStore(s3_client, nightly_chunk_prefix(post.slug))
+            if s3_client is not None
+            else None
+        )
+        extra: dict[str, object] = {}
+        if store is not None:
+            extra["chunk_store"] = store
+        if max_minutes is not None:
+            extra["should_stop"] = should_stop
         try:
             out_path = synthesize_post(
-                catalog, post.slug, provider_name, force=force, provider=provider
+                catalog, post.slug, provider_name, force=force, provider=provider, **extra
             )
             if out_path is None:
-                skipped += 1
-                processed_count += 1
-                last_slug = post.slug
-                last_status = "skipped"
-                if manifest_enabled:
-                    manifest_items.append(
-                        ShardManifestItem(
-                            slug=post.slug,
-                            status="skip",
-                            year=post.year,
-                            error=post.audio_error,
-                        )
-                    )
-                emit_checkpoint()
-                emit_progress()
                 continue
 
-            audio_etag: str | None = None
             if qa_checked < qa_first:
                 qa_checked += 1
                 qa_result = qa_post_audio(catalog, post.slug)
@@ -778,57 +671,17 @@ def synthesize_batch(
                     if getattr(qa_result, "auto_rerun", True):
                         queue_audio_rerun(catalog, post.slug, qa_result.reason)
                     err += 1
-                    if manifest_enabled:
-                        manifest_items.append(
-                            ShardManifestItem(
-                                slug=post.slug,
-                                status="error",
-                                year=post.year,
-                                error=qa_result.reason,
-                            )
-                        )
                     if progress:
                         progress(
-                            f"qa failed {post.slug}; queued for rerun: "
-                            f"{qa_result.reason}"
+                            f"qa failed {post.slug}; queued for rerun: {qa_result.reason}"
                             if getattr(qa_result, "auto_rerun", True)
-                            else f"qa failed {post.slug} (no auto-rerun): "
-                            f"{qa_result.reason}"
+                            else f"qa failed {post.slug} (no auto-rerun): {qa_result.reason}"
                         )
-                    invocation_err += 1
-                    processed_count += 1
-                    last_slug = post.slug
-                    last_status = "error"
-                    emit_checkpoint()
-                    emit_progress()
                     if stop_on_qa_failure:
-                        if manifest_enabled:
-                            incomplete_reason = (
-                                "Distributed synthesize halted after QA failure for "
-                                f"{post.slug}: {qa_result.reason}"
-                            )
                         break
                     continue
                 if progress:
                     progress(f"qa passed {post.slug}: {qa_result.reason}")
-            if upload_r2:
-                client = s3_client or get_s3_client()
-                audio_key = f"audio/{post.year or 1970}/{post.slug}.mp3"
-                audio_etag = upload_file(client, out_path, audio_key, "audio/mpeg")
-                update_fields = {"backfill_run_id": run_id} if run_id else {}
-                if audio_etag is not None:
-                    update_fields["audio_etag"] = audio_etag
-                if update_fields:
-                    catalog.update_post(post.slug, **update_fields)
-            if manifest_enabled:
-                manifest_items.append(
-                    _manifest_done_item(
-                        catalog,
-                        post.slug,
-                        year=post.year,
-                        audio_etag=audio_etag,
-                    )
-                )
             if progress:
                 rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
                 try:
@@ -841,63 +694,265 @@ def synthesize_batch(
                     )
                 except Exception:
                     mps_mb = 0
-                progress(
-                    f"synthesized {post.slug}  "
-                    f"[rss={rss_mb}MB mps={mps_mb}MB]"
-                )
+                progress(f"synthesized {post.slug}  [rss={rss_mb}MB mps={mps_mb}MB]")
             ok += 1
-            invocation_ok += 1
-            processed_count += 1
-            last_slug = post.slug
-            last_status = "done"
-            emit_checkpoint()
-            emit_progress()
+            report = read_qa_report(post.slug)
+            if report and report.get("best_effort"):
+                best_effort.append(f"• `{post.slug}`: {report.get('reason')}")
+            if store is not None:
+                try:
+                    store.clear()
+                except Exception as exc:  # noqa: BLE001 - leftover chunks are harmless
+                    if progress:
+                        progress(f"could not delete saved chunks for {post.slug}: {exc}")
+        except SynthesisPaused:
+            paused = post.slug
+            break
         except Exception as e:
             catalog.update_post(post.slug, audio_status="error", audio_error=str(e)[:500])
             err += 1
-            invocation_err += 1
-            processed_count += 1
-            last_slug = post.slug
-            last_status = "error"
-            if manifest_enabled:
-                manifest_items.append(
-                    ShardManifestItem(
-                        slug=post.slug,
-                        status="error",
-                        year=post.year,
-                        error=str(e)[:500],
-                    )
-                )
             if progress:
                 progress(f"error {post.slug}: {e}")
-            emit_checkpoint()
+
+    if paused:
+        note = f"Stopped before finishing {paused}; it stays pending for the next run."
+        if progress:
+            progress(note)
+        if max_minutes is not None:
+            alerts.send_slack(f":hourglass: Kellblog Audio: {note}")
+    if best_effort:
+        alerts.send_slack(
+            "\n".join(
+                [":ear: Kellblog Audio: published as best effort, please listen", *best_effort]
+            )
+        )
+    return ok, err
+
+
+# ---------------------------------------------------------------------------
+# Regeneration shards (see distributed_backfill.py and promote.py)
+# ---------------------------------------------------------------------------
+
+EPISODE_ATTEMPTS = 2
+
+
+def _stage_episode(
+    catalog: Catalog,
+    client,
+    run_id: str,
+    slug: str,
+    *,
+    provider: TTSProvider,
+    should_stop: Callable[[], bool],
+    store,
+) -> ShardManifestItem:
+    """Render one episode and upload its audio and QA report under the run prefix."""
+    from kellblog_audio import config
+    from kellblog_audio.config import R2_BUCKET
+    from kellblog_audio.distributed_backfill import staged_audio_key, staged_qa_key
+    from kellblog_audio.qa import read_qa_report
+
+    qa_path = config.QA_TRANSCRIPTS_DIR / f"{slug}.qa.json"
+    qa_path.unlink(missing_ok=True)  # never accept a report left by an earlier render
+    out_path = synthesize_post(
+        catalog,
+        slug,
+        force=True,
+        provider=provider,
+        chunk_store=store,
+        should_stop=should_stop,
+    )
+    post = catalog.get(slug)
+    if out_path is None:
+        return ShardManifestItem(slug=slug, status="skip", year=post.year)
+
+    report = read_qa_report(slug, output_dir=config.QA_TRANSCRIPTS_DIR)
+    if report is None:
+        raise RuntimeError("no QA report was written")
+    if not any(report.get(name) is True for name in ("passed", "waived", "best_effort")):
+        raise RuntimeError(f"QA did not accept the audio: {report.get('reason')}")
+    payload = out_path.read_bytes()
+    if report.get("audio_sha256") not in (None, hashlib.sha256(payload).hexdigest()):
+        raise RuntimeError("QA report describes different audio")
+
+    audio_key = staged_audio_key(run_id, post.year, slug)
+    etag = upload_bytes(client, payload, audio_key, "audio/mpeg")
+    stored = client.head_object(Bucket=R2_BUCKET, Key=audio_key)["ContentLength"]
+    if stored != len(payload):
+        raise RuntimeError(f"staged upload is {stored} bytes, expected {len(payload)}")
+    upload_bytes(client, qa_path.read_bytes(), staged_qa_key(run_id, slug), "application/json")
+
+    return ShardManifestItem(
+        slug=slug,
+        status="done",
+        year=post.year,
+        audio_path=post.audio_path,
+        duration_sec=post.duration_sec,
+        audio_bytes=len(payload),
+        audio_etag=etag,
+        qa_passed=report.get("passed") is True,
+        best_effort=bool(report.get("best_effort")),
+        reason=report.get("reason"),
+        retries=report.get("chunk_retries"),
+    )
+
+
+def synthesize_shard(
+    catalog: Catalog,
+    run_id: str,
+    shard_index: int,
+    *,
+    max_minutes: float | None = None,
+    provider_name: str | None = None,
+    progress: Callable[[str], None] | None = None,
+) -> bool:
+    """Work through one shard of a run. Returns False if it stopped with work left.
+
+    ``catalog`` must be the run's restored baseline. A manifest is uploaded only when
+    every episode of the shard has an outcome.
+    """
+    import time
+
+    from kellblog_audio.chunk_store import SynthesisPaused
+    from kellblog_audio.config import VOICE_PROFILE
+    from kellblog_audio.distributed_backfill import (
+        R2ChunkStore,
+        chunk_prefix,
+        load_run_plan,
+        manifest_key,
+    )
+
+    _stop_requested.clear()
+    should_stop = _stop_check(max_minutes)
+    client = get_s3_client()
+    plan = load_run_plan(run_id, client)
+    if not 0 <= shard_index < plan.shard_count:
+        raise ValueError(f"shard {shard_index} is not in this {plan.shard_count}-shard run")
+    if plan.voice_profile != VOICE_PROFILE:
+        raise RuntimeError(
+            f"run voice {plan.voice_profile} differs from the configured {VOICE_PROFILE}"
+        )
+    settings = get_settings()
+    settings.ensure_dirs()
+
+    assigned = plan.shards[shard_index]
+    checkpoint = read_shard_checkpoint(run_id, shard_index, plan.shard_count)
+    # Errored episodes get another chance when a shard is resumed.
+    items = [i for i in (checkpoint.items if checkpoint else []) if i.status != "error"]
+    started_at = (checkpoint.started_at if checkpoint else None) or _now_iso()
+    finished = {item.slug for item in items}
+    advanced = False
+    last: ShardManifestItem | None = None
+
+    def emit_progress(*, complete: bool = False, error: str | None = None) -> None:
+        counts = ShardManifest(run_id=run_id, items=items).counts
+        payload = ShardProgress(
+            run_id=run_id,
+            shard_index=shard_index,
+            shard_count=plan.shard_count,
+            started_at=started_at,
+            updated_at=_now_iso(),
+            finished_at=_now_iso() if complete else None,
+            assigned_count=len(assigned),
+            processed_count=len(items),
+            counts=counts,
+            last_slug=last.slug if last else None,
+            last_status=last.status if last else None,
+            complete=complete,
+            error=error,
+            advanced=advanced,
+        ).to_json()
+        upload_bytes(
+            client,
+            payload.encode("utf-8"),
+            shard_progress_key(run_id, shard_index, plan.shard_count),
+            "application/json",
+        )
+
+    def manifest(finished_at: str | None = None) -> bytes:
+        return ShardManifest(
+            run_id=run_id,
+            shard_index=shard_index,
+            shard_count=plan.shard_count,
+            started_at=started_at,
+            finished_at=finished_at,
+            items=items,
+        ).to_json().encode("utf-8")
+
+    def chunk_saved() -> None:
+        nonlocal advanced
+        if not advanced:
+            advanced = True
             emit_progress()
 
-    if manifest_enabled and incomplete_reason:
-        emit_checkpoint()
-        emit_progress(complete=False, error=incomplete_reason)
-        raise RuntimeError(incomplete_reason)
+    emit_progress()
+    provider = get_provider(provider_name)
+    checkpoint_key = shard_checkpoint_key(run_id, shard_index, plan.shard_count)
+    paused = False
 
-    emit_checkpoint(complete=True)
-    if progress_enabled:
-        emit_progress(complete=True)
+    for slug in assigned:
+        if slug in finished:
+            continue
+        if should_stop():
+            paused = True
+            break
+        store = R2ChunkStore(client, chunk_prefix(run_id, slug), on_put=chunk_saved)
+        began = time.monotonic()
+        item = None
+        for attempt in range(1, EPISODE_ATTEMPTS + 1):
+            try:
+                item = _stage_episode(
+                    catalog,
+                    client,
+                    run_id,
+                    slug,
+                    provider=provider,
+                    should_stop=should_stop,
+                    store=store,
+                )
+                break
+            except SynthesisPaused:
+                paused = True
+                break
+            except Exception as exc:  # noqa: BLE001 - one bad episode must not end the shard
+                if progress:
+                    progress(f"error {slug} (attempt {attempt}): {exc}")
+                if attempt == EPISODE_ATTEMPTS:
+                    post = catalog.get(slug)
+                    item = ShardManifestItem(
+                        slug=slug,
+                        status="error",
+                        year=post.year if post else None,
+                        error=str(exc)[:500],
+                    )
+        if paused:
+            break
+        item = replace(item, wall_sec=int(time.monotonic() - began))
+        items.append(item)
+        last = item
+        advanced = True
+        upload_bytes(client, manifest(), checkpoint_key, "application/json")
+        emit_progress()
+        if item.status == "done":
+            try:
+                store.clear()
+            except Exception as exc:  # noqa: BLE001 - leftover chunks only cost storage
+                if progress:
+                    progress(f"could not delete saved chunks for {slug}: {exc}")
+        if progress:
+            progress(f"{item.status} {slug}")
 
-    if manifest_enabled:
-        manifest = ShardManifest(
-            run_id=run_id or "local",
-            shard_index=shard_index,
-            shard_count=shard_count,
-            provider=getattr(provider, "name", provider_name),
-            started_at=manifest_started_at,
-            finished_at=_now_iso(),
-            qa_checked=qa_checked,
-            items=manifest_items,
-        )
-        manifest_json = manifest.to_json()
-        if manifest_out is not None:
-            manifest_out.parent.mkdir(parents=True, exist_ok=True)
-            manifest_out.write_text(manifest_json, encoding="utf-8")
-        if manifest_r2_key is not None:
-            client = s3_client or get_s3_client()
-            upload_bytes(client, manifest_json.encode("utf-8"), manifest_r2_key, "application/json")
-    return invocation_ok, invocation_err
+    if paused:
+        upload_bytes(client, manifest(), checkpoint_key, "application/json")
+        emit_progress(error="paused at the time limit; resume to continue")
+        if progress:
+            progress(f"paused with {len(assigned) - len(items)} episode(s) left")
+        return False
+
+    payload = manifest(_now_iso())
+    upload_bytes(client, payload, checkpoint_key, "application/json")
+    upload_bytes(
+        client, payload, manifest_key(run_id, shard_index, plan.shard_count), "application/json"
+    )
+    emit_progress(complete=True)
+    return True

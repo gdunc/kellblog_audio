@@ -1,20 +1,28 @@
-"""Helpers for run-scoped distributed backfill coordination."""
+"""Run-scoped state for regenerating the archive on parallel GitHub runners.
+
+Everything a run produces lives under ``backfill/runs/<run_id>/`` in R2. Nothing here
+writes to the live ``audio/`` keys, feed or catalog backups; see ``promote.py`` for that.
+"""
 
 from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+import subprocess
+import tempfile
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from kellblog_audio.catalog import Catalog
+from kellblog_audio.catalog import Catalog, PostRow
+from kellblog_audio.config import R2_BUCKET, VOICE_PROFILE
 from kellblog_audio.ingest import ingest_all
-from kellblog_audio.config import R2_BUCKET, get_settings
-from kellblog_audio.publish import backup_catalog, get_s3_client, restore_catalog, upload_file
+from kellblog_audio.publish import backup_catalog, get_s3_client, restore_catalog, upload_bytes
 
 _ALLOWED_ITEM_STATUSES = frozenset({"done", "error", "skip", "skipped"})
+MAX_SHARD_COUNT = 256  # GitHub's job matrix limit
+_RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def _required_done_fields(item: "ShardManifestItem") -> list[str]:
@@ -24,15 +32,6 @@ def _required_done_fields(item: "ShardManifestItem") -> list[str]:
         "audio_bytes": item.audio_bytes,
     }
     return [field for field, value in required.items() if value is None]
-
-
-def _update_post_in_txn(conn: Any, slug: str, **fields: Any) -> None:
-    if not fields:
-        return
-    cols = ", ".join(f"{key} = ?" for key in fields)
-    values = list(fields.values()) + [slug]
-    conn.execute(f"UPDATE posts SET {cols} WHERE slug = ?", values)
-
 
 @dataclass(frozen=True)
 class ShardManifestItem:
@@ -44,6 +43,11 @@ class ShardManifestItem:
     audio_bytes: int | None = None
     audio_etag: str | None = None
     error: str | None = None
+    qa_passed: bool | None = None
+    best_effort: bool | None = None
+    reason: str | None = None
+    retries: int | None = None
+    wall_sec: int | None = None
 
     def __post_init__(self) -> None:
         if not self.slug:
@@ -63,16 +67,7 @@ class ShardManifestItem:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ShardManifestItem:
-        return cls(
-            slug=data["slug"],
-            status=data["status"],
-            year=data.get("year"),
-            audio_path=data.get("audio_path"),
-            duration_sec=data.get("duration_sec"),
-            audio_bytes=data.get("audio_bytes"),
-            audio_etag=data.get("audio_etag"),
-            error=data.get("error"),
-        )
+        return cls(**{key: data[key] for key in cls.__dataclass_fields__ if key in data})
 
 
 @dataclass(frozen=True)
@@ -138,14 +133,6 @@ class ShardManifest:
 
 
 @dataclass(frozen=True)
-class MergeResult:
-    run_id: str
-    done: int = 0
-    errors: int = 0
-    skipped: int = 0
-
-
-@dataclass(frozen=True)
 class ShardProgress:
     run_id: str
     shard_index: int
@@ -161,6 +148,8 @@ class ShardProgress:
     last_status: str | None = None
     complete: bool = False
     error: str | None = None
+    # Did this attempt finish an episode or save at least one new chunk?
+    advanced: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = {
@@ -178,6 +167,7 @@ class ShardProgress:
             "last_status": self.last_status,
             "complete": self.complete,
             "error": self.error,
+            "advanced": self.advanced,
         }
         return {key: value for key, value in data.items() if value is not None}
 
@@ -201,6 +191,7 @@ class ShardProgress:
             last_status=data.get("last_status"),
             complete=bool(data.get("complete", False)),
             error=data.get("error"),
+            advanced=data.get("advanced"),
         )
 
     @classmethod
@@ -228,158 +219,326 @@ class ShardManifestSnapshot:
 
 
 @dataclass(frozen=True)
-class BackfillRunPlan:
-    run_id: str
-    shard_count: int
-    qa_first: int
-    year: str | None = None
-    local_helper_shards: list[int] = field(default_factory=list)
-    completed_shards: list[int] = field(default_factory=list)
-    missing_shards: list[int] = field(default_factory=list)
-    gha_shards: list[int] = field(default_factory=list)
-    resume_requested: bool = False
+class RunPlan:
+    """The fixed worklist and shard assignment of a run, so resumes are identical."""
 
-
-@dataclass(frozen=True)
-class SeedBackfillBaselineResult:
     run_id: str
-    baseline_key: str
-    uploaded: int = 0
-    requeued_errors: int = 0
+    voice_profile: str
+    created_at: str
+    years: str
+    slugs: list[str]
+    shards: list[list[str]]
+    posts: dict[str, dict[str, Any]]
+    ineligible: list[str] = field(default_factory=list)
+
+    @property
+    def shard_count(self) -> int:
+        return len(self.shards)
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), indent=2, sort_keys=True)
+
+    @classmethod
+    def from_json(cls, raw: str) -> "RunPlan":
+        return cls(**json.loads(raw))
 
 
 @dataclass(frozen=True)
 class BackfillAutoRestartPlan:
     should_dispatch: bool
-    mode: str
     reason: str
     next_resume_depth: int
-    gha_shards: list[int] = field(default_factory=list)
     missing_shards: list[int] = field(default_factory=list)
-    resume_run_id: str | None = None
-    seed_run_id: str | None = None
+
+
+def validate_run_id(run_id: str) -> str:
+    value = (run_id or "").strip()
+    if not _RUN_ID_PATTERN.match(value):
+        raise ValueError(f"invalid run_id: {run_id!r}")
+    return value
+
+
+def run_key(run_id: str, suffix: str) -> str:
+    return f"backfill/runs/{run_id}/{suffix}"
 
 
 def baseline_catalog_key(run_id: str) -> str:
-    return f"backfill/runs/{run_id}/baseline/catalog.sqlite"
+    return run_key(run_id, "baseline/catalog.sqlite")
 
 
 def final_catalog_key(run_id: str) -> str:
-    return f"backfill/runs/{run_id}/catalog/final.sqlite"
+    return run_key(run_id, "catalog/final.sqlite")
+
+
+def plan_key(run_id: str) -> str:
+    return run_key(run_id, "plan.json")
+
+
+def staged_audio_key(run_id: str, year: int | None, slug: str) -> str:
+    return run_key(run_id, f"audio/{year or 1970}/{slug}.mp3")
+
+
+def staged_qa_key(run_id: str, slug: str) -> str:
+    return run_key(run_id, f"qa/{slug}.qa.json")
+
+
+def chunk_prefix(run_id: str, slug: str) -> str:
+    return run_key(run_id, f"chunks/{slug}/")
+
+
+def nightly_chunk_prefix(slug: str) -> str:
+    return f"backfill/nightly/chunks/{slug}/"
 
 
 def _manifest_prefix(run_id: str) -> str:
-    return f"backfill/runs/{run_id}/manifests/"
+    return run_key(run_id, "manifests/")
+
+
+def manifest_key(run_id: str, shard_index: int, shard_count: int) -> str:
+    return f"{_manifest_prefix(run_id)}shard-{shard_index}-of-{shard_count}.json"
 
 
 def shard_checkpoint_key(run_id: str, shard_index: int, shard_count: int) -> str:
-    return f"backfill/runs/{run_id}/checkpoints/shard-{shard_index}-of-{shard_count}.json"
+    return run_key(run_id, f"checkpoints/shard-{shard_index}-of-{shard_count}.json")
 
 
 def shard_progress_key(run_id: str, shard_index: int, shard_count: int) -> str:
-    return f"backfill/runs/{run_id}/progress/shard-{shard_index}-of-{shard_count}.json"
+    return run_key(run_id, f"progress/shard-{shard_index}-of-{shard_count}.json")
 
 
-def create_backfill_baseline(catalog: Catalog, run_id: str) -> str:
-    ingest_all(catalog)
-    return backup_catalog(catalog, key=baseline_catalog_key(run_id))
+def is_missing_error(exc: Exception) -> bool:
+    text = str(exc)
+    return "NoSuchKey" in text or "Not Found" in text or "(404)" in text
 
 
-def prepare_backfill_baseline(catalog: Catalog, run_id: str, *, resume: bool = False) -> str:
-    key = baseline_catalog_key(run_id)
-    if not resume:
-        return create_backfill_baseline(catalog, run_id)
-    if not restore_catalog(catalog, key=key):
-        raise ValueError(f"no baseline catalog found for run_id: {run_id}")
-    catalog.init_schema()
-    return key
+def read_object(client, key: str) -> bytes | None:
+    """Return the object's bytes, or None only if it does not exist."""
+    try:
+        return client.get_object(Bucket=R2_BUCKET, Key=key)["Body"].read()
+    except Exception as exc:
+        if is_missing_error(exc):
+            return None
+        raise
 
 
-def requeue_error_posts(catalog: Catalog, *, status: str = "stale") -> int:
-    if status not in {"pending", "stale"}:
-        raise ValueError("status must be pending or stale")
-
-    requeued = 0
-    for post in catalog.list_by_filter(audio_status="error"):
-        catalog.update_post(
-            post.slug,
-            audio_path=None,
-            audio_bytes=None,
-            audio_etag=None,
-            audio_status=status,
-            audio_error=None,
-            duration_sec=None,
-            feed_published_at=None,
-            backfill_run_id=None,
-        )
-        requeued += 1
-    return requeued
+def list_keys(client, prefix: str) -> list[str]:
+    paginator = client.get_paginator("list_objects_v2")
+    return [
+        item["Key"]
+        for page in paginator.paginate(Bucket=R2_BUCKET, Prefix=prefix)
+        for item in page.get("Contents", [])
+    ]
 
 
-def seed_backfill_baseline_from_local_catalog(
+# ---------------------------------------------------------------------------
+# Chunk storage
+# ---------------------------------------------------------------------------
+
+
+def _ffprobe_codec(path: Path) -> str:
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+         "stream=codec_name", "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        capture_output=True, text=True, check=True,
+    )
+    return result.stdout.strip()
+
+
+def _flac_source_codec(path: Path) -> str:
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format_tags=source_codec",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        capture_output=True, text=True, check=True,
+    )
+    return result.stdout.strip() or "pcm_s16le"
+
+
+class R2ChunkStore:
+    """``ChunkStore`` that keeps finished chunk WAVs in R2 as FLAC.
+
+    Other files the engine saves alongside them (JSON stats) are stored byte for byte.
+    16/24-bit audio round-trips exactly; float WAVs are stored at 24 bits, far below
+    anything audible. The original sample format is restored on the way out.
+    """
+
+    def __init__(self, client, prefix: str, on_put: Callable[[], None] | None = None) -> None:
+        self.client = client
+        self.prefix = prefix
+        self.on_put = on_put
+
+    def _key(self, key: str, path: Path) -> str:
+        return f"{self.prefix}{key}" + (".flac" if path.suffix == ".wav" else path.suffix)
+
+    def get(self, key: str, dest: Path) -> bool:
+        payload = read_object(self.client, self._key(key, dest))
+        if payload is None:
+            return False
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.suffix != ".wav":
+            dest.write_bytes(payload)
+            return True
+        with tempfile.TemporaryDirectory() as tmp:
+            flac = Path(tmp) / "chunk.flac"
+            flac.write_bytes(payload)
+            try:
+                codec = _flac_source_codec(flac)
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(flac), "-map_metadata", "-1",
+                     "-c:a", codec, str(dest)],
+                    check=True, capture_output=True,
+                )
+            except subprocess.CalledProcessError:
+                dest.unlink(missing_ok=True)
+                return False  # a damaged chunk is simply rendered again
+        return True
+
+    def put(self, key: str, path: Path) -> None:
+        if path.suffix != ".wav":
+            upload_bytes(
+                self.client, path.read_bytes(), self._key(key, path), "application/octet-stream"
+            )
+            return
+        codec = _ffprobe_codec(path)
+        with tempfile.TemporaryDirectory() as tmp:
+            flac = Path(tmp) / "chunk.flac"
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(path), "-c:a", "flac", "-sample_fmt",
+                 "s16" if codec in {"pcm_s16le", "pcm_u8"} else "s32",
+                 "-metadata", f"source_codec={codec}", str(flac)],
+                check=True, capture_output=True,
+            )
+            upload_bytes(self.client, flac.read_bytes(), self._key(key, path), "audio/flac")
+        if self.on_put:
+            self.on_put()
+
+    def clear(self) -> None:
+        for key in list_keys(self.client, self.prefix):
+            self.client.delete_object(Bucket=R2_BUCKET, Key=key)
+
+
+# ---------------------------------------------------------------------------
+# Planning
+# ---------------------------------------------------------------------------
+
+
+def parse_years(raw: str | None) -> set[int] | None:
+    """``"2025-2026"``, ``"2024"`` or ``"2009,2011-2012"``; blank means every year."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    years: set[int] = set()
+    for token in text.split(","):
+        match = re.fullmatch(r"\s*(\d{4})\s*(?:-\s*(\d{4})\s*)?", token)
+        if not match:
+            raise ValueError(f"years must look like 2024 or 2025-2026, got {raw!r}")
+        start, end = int(match.group(1)), int(match.group(2) or match.group(1))
+        if end < start:
+            raise ValueError(f"year range is backwards: {token.strip()}")
+        years.update(range(start, end + 1))
+    return years
+
+
+def parse_slugs(raw: str | None) -> list[str]:
+    return list(dict.fromkeys(s for s in re.split(r"[\s,]+", raw or "") if s))
+
+
+def is_eligible(post: PostRow) -> bool:
+    return bool(
+        post.text
+        and not post.paywalled
+        and post.audio_status not in ("skip", "paywalled")
+        and post.voice_profile != VOICE_PROFILE
+    )
+
+
+def select_worklist(
+    catalog: Catalog, *, years: str | None = None, slugs: str | None = None
+) -> tuple[list[PostRow], list[str]]:
+    """Return (posts to regenerate, requested slugs that need no work)."""
+    wanted_years = parse_years(years)
+    wanted_slugs = parse_slugs(slugs)
+    posts = catalog.list_by_filter()
+    ineligible: list[str] = []
+    if wanted_slugs:
+        by_slug = {post.slug: post for post in posts}
+        unknown = [slug for slug in wanted_slugs if slug not in by_slug]
+        if unknown:
+            raise ValueError("unknown slugs: " + ", ".join(unknown))
+        posts = [by_slug[slug] for slug in wanted_slugs]
+        ineligible = [post.slug for post in posts if not is_eligible(post)]
+    if wanted_years is not None:
+        posts = [post for post in posts if post.year in wanted_years]
+    return [post for post in posts if is_eligible(post)], ineligible
+
+
+def balance_shards(sizes: dict[str, int], shard_count: int) -> list[list[str]]:
+    """Greedy longest-first assignment to the lightest shard; empty shards are dropped."""
+    if not 1 <= shard_count <= MAX_SHARD_COUNT:
+        raise ValueError(f"shard_count must be between 1 and {MAX_SHARD_COUNT}")
+    shards: list[list[str]] = [[] for _ in range(shard_count)]
+    loads = [0] * shard_count
+    for slug, size in sorted(sizes.items(), key=lambda item: (-item[1], item[0])):
+        target = loads.index(min(loads))
+        shards[target].append(slug)
+        loads[target] += size
+    return [shard for shard in shards if shard]
+
+
+def load_run_plan(run_id: str, client=None) -> RunPlan:
+    raw = read_object(client or get_s3_client(), plan_key(run_id))
+    if raw is None:
+        raise ValueError(f"no plan found for run_id: {run_id}")
+    plan = RunPlan.from_json(raw.decode("utf-8"))
+    if plan.run_id != run_id:
+        raise ValueError(f"plan run_id mismatch: {plan.run_id} != {run_id}")
+    return plan
+
+
+def create_run_plan(
     catalog: Catalog,
     run_id: str,
     *,
-    retry_errors: bool = False,
-) -> SeedBackfillBaselineResult:
-    ingest_all(catalog)
-    settings = get_settings()
+    shard_count: int,
+    years: str | None = None,
+    slugs: str | None = None,
+) -> RunPlan:
+    """Restore the latest live catalog, ingest, and fix this run's worklist.
+
+    Never falls back to an empty catalog: a feed built from one would drop episodes.
+    """
+    run_id = validate_run_id(run_id)
     client = get_s3_client()
-    uploaded = 0
-
-    for post in catalog.list_by_filter(audio_status="done"):
-        if not post.audio_path:
-            raise ValueError(f"done post missing audio_path: {post.slug}")
-        local_path = settings.root / post.audio_path
-        if not local_path.exists():
-            raise ValueError(f"done post missing local audio file: {post.slug}")
-        audio_key = f"audio/{post.year or 1970}/{post.slug}.mp3"
-        audio_etag = upload_file(client, local_path, audio_key, "audio/mpeg")
-        update_fields: dict[str, Any] = {"backfill_run_id": run_id}
-        if audio_etag is not None:
-            update_fields["audio_etag"] = audio_etag
-        catalog.update_post(post.slug, **update_fields)
-        uploaded += 1
-
-    requeued_errors = requeue_error_posts(catalog) if retry_errors else 0
-    baseline_key = backup_catalog(catalog, key=baseline_catalog_key(run_id))
-    return SeedBackfillBaselineResult(
-        run_id=run_id,
-        baseline_key=baseline_key,
-        uploaded=uploaded,
-        requeued_errors=requeued_errors,
-    )
-
-
-def seed_backfill_baseline_from_run_catalog(
-    catalog: Catalog,
-    run_id: str,
-    source_run_id: str,
-    *,
-    source_kind: str = "final",
-    retry_errors: bool = True,
-) -> SeedBackfillBaselineResult:
-    normalized_kind = source_kind.strip().lower()
-    if normalized_kind == "final":
-        source_key = final_catalog_key(source_run_id)
-    elif normalized_kind == "baseline":
-        source_key = baseline_catalog_key(source_run_id)
-    else:
-        raise ValueError("source_kind must be baseline or final")
-
-    if not restore_catalog(catalog, key=source_key):
-        raise ValueError(
-            f"no {normalized_kind} catalog found for source_run_id: {source_run_id}"
-        )
+    if read_object(client, plan_key(run_id)) is not None:
+        raise ValueError(f"run {run_id} already has a plan; resume it instead")
+    if not restore_catalog(catalog):
+        raise RuntimeError("no live catalog backup found in R2; refusing to start")
     catalog.init_schema()
-    requeued_errors = requeue_error_posts(catalog) if retry_errors else 0
-    baseline_key = backup_catalog(catalog, key=baseline_catalog_key(run_id))
-    return SeedBackfillBaselineResult(
+    if not catalog.list_by_filter(audio_status="done"):
+        raise RuntimeError("the restored live catalog has no finished episodes; aborting")
+    ingest_all(catalog)
+
+    posts, ineligible = select_worklist(catalog, years=years, slugs=slugs)
+    if not posts:
+        raise ValueError(
+            f"nothing to regenerate for years={years or 'all'} slugs={slugs or 'none'}"
+        )
+    plan = RunPlan(
         run_id=run_id,
-        baseline_key=baseline_key,
-        uploaded=0,
-        requeued_errors=requeued_errors,
+        voice_profile=VOICE_PROFILE,
+        created_at=datetime.now(timezone.utc).isoformat(),
+        years=(years or "").strip(),
+        slugs=parse_slugs(slugs),
+        shards=balance_shards({p.slug: len(p.text or "") for p in posts}, shard_count),
+        posts={
+            p.slug: {"year": p.year, "content_hash": p.content_hash, "chars": len(p.text or "")}
+            for p in posts
+        },
+        ineligible=ineligible,
     )
+    backup_catalog(catalog, key=baseline_catalog_key(run_id))
+    # The plan is written last: its presence means the baseline is complete.
+    upload_bytes(client, plan.to_json().encode("utf-8"), plan_key(run_id), "application/json")
+    return plan
 
 
 def read_shard_checkpoint(
@@ -499,338 +658,69 @@ def read_backfill_manifest_state(run_id: str, shard_count: int) -> ShardManifest
     )
 
 
-def download_backfill_manifests(
-    run_id: str,
-    shard_count: int,
-    manifest_dir: Path,
-) -> list[Path]:
-    snapshot = read_backfill_manifest_state(run_id, shard_count)
-    if (
-        snapshot.missing_shards
-        or snapshot.unexpected_keys
-        or len(snapshot.found_shards) != shard_count
-    ):
-        raise ValueError(
-            "missing or unexpected shard manifests for "
-            f"{run_id}: found={len(snapshot.found_shards)}/{shard_count}, "
-            f"missing={snapshot.missing_shards or 'none'}, "
-            f"unexpected={snapshot.unexpected_keys or 'none'}"
-        )
-
-    manifest_dir.mkdir(parents=True, exist_ok=True)
-    client = get_s3_client()
-    prefix = _manifest_prefix(run_id)
-    manifest_paths: list[Path] = []
-    for shard_index in range(shard_count):
-        key = f"{prefix}shard-{shard_index}-of-{shard_count}.json"
-        path = manifest_dir / f"shard-{shard_index}-of-{shard_count}.json"
-        client.download_file(R2_BUCKET, key, str(path))
-        manifest_paths.append(path)
-    return manifest_paths
-
-
-def parse_local_helper_shards(raw: str | None, shard_count: int) -> list[int]:
-    if shard_count < 1:
-        raise ValueError("shard_count must be >= 1")
-    helper_shards: list[int] = []
-    if not raw:
-        return helper_shards
-
-    for token in raw.split(","):
-        value = token.strip()
-        if not value:
-            continue
-        shard = int(value)
-        if not 0 <= shard < shard_count:
-            raise ValueError(
-                f"local_helper_shards contains out-of-range shard {shard}; expected 0..{shard_count - 1}"
-            )
-        helper_shards.append(shard)
-    return sorted(set(helper_shards))
-
-
-def _normalize_year(year: str | None) -> str | None:
-    if year is None:
-        return None
-    value = year.strip()
-    if not value:
-        return None
-    try:
-        return str(int(value))
-    except ValueError as exc:
-        raise ValueError("year must be blank or an integer") from exc
-
-
-def plan_backfill_run(
-    *,
-    shard_count: int,
-    qa_first: int,
-    year: str | None = None,
-    local_helper_shards_raw: str | None = None,
-    github_run_id: str | None = None,
-    resume_run_id: str | None = None,
-    now: datetime | None = None,
-) -> BackfillRunPlan:
-    if shard_count < 1:
-        raise ValueError("shard_count must be >= 1")
-    if qa_first < 0:
-        raise ValueError("qa_first must be >= 0")
-
-    normalized_year = _normalize_year(year)
-    helper_shards = parse_local_helper_shards(local_helper_shards_raw, shard_count)
-    normalized_resume_run_id = (resume_run_id or "").strip() or None
-    resume_requested = normalized_resume_run_id is not None
-
-    if resume_requested:
-        run_id = normalized_resume_run_id
-        manifest_state = read_backfill_manifest_state(run_id, shard_count)
-        if manifest_state.unexpected_keys:
-            raise ValueError(
-                "unexpected manifest keys for resumed run: "
-                + ", ".join(manifest_state.unexpected_keys)
-            )
-    else:
-        if not github_run_id:
-            raise ValueError("github_run_id is required for a fresh run")
-        timestamp = now or datetime.now(timezone.utc)
-        run_id = f"{timestamp:%Y%m%dT%H%M%SZ}-{github_run_id}"
-        manifest_state = ShardManifestSnapshot(
-            run_id=run_id,
-            shard_count=shard_count,
-            found_shards=[],
-            missing_shards=list(range(shard_count)),
-            unexpected_keys=[],
-        )
-
-    gha_shards = [
-        shard for shard in manifest_state.missing_shards if shard not in helper_shards
-    ]
-    return BackfillRunPlan(
-        run_id=run_id,
-        shard_count=shard_count,
-        qa_first=qa_first,
-        year=normalized_year,
-        local_helper_shards=helper_shards,
-        completed_shards=manifest_state.found_shards,
-        missing_shards=manifest_state.missing_shards,
-        gha_shards=gha_shards,
-        resume_requested=resume_requested,
-    )
-
-
 def plan_backfill_auto_restart(
     *,
     run_id: str,
     shard_count: int,
-    qa_first: int,
-    year: str | None = None,
-    local_helper_shards_raw: str | None = None,
     auto_resume: bool = True,
     resume_depth: int = 0,
     max_auto_resumes: int = 10,
-    summary_error_count: int | None = None,
-    stalled_gha_shards: list[int] | None = None,
+    stalled_shards: list[int] | None = None,
 ) -> BackfillAutoRestartPlan:
+    """Continue a run while shards are unfinished and at least one is still advancing.
+
+    A failed finalize is deliberately not retried here: re-running it is safe, but a
+    person should see why promotion failed first.
+    """
     if resume_depth < 0:
         raise ValueError("resume_depth must be >= 0")
     if max_auto_resumes < 0:
         raise ValueError("max_auto_resumes must be >= 0")
 
-    next_resume_depth = resume_depth + 1
+    def decide(dispatch: bool, reason: str, missing: list[int] | None = None):
+        return BackfillAutoRestartPlan(dispatch, reason, resume_depth + 1, missing or [])
+
     if not auto_resume:
-        return BackfillAutoRestartPlan(
-            should_dispatch=False,
-            mode="none",
-            reason="auto-resume disabled",
-            next_resume_depth=next_resume_depth,
-        )
+        return decide(False, "auto-resume disabled")
+    missing = read_backfill_manifest_state(run_id, shard_count).missing_shards
+    if not missing:
+        return decide(False, "every shard is complete")
     if resume_depth >= max_auto_resumes:
-        return BackfillAutoRestartPlan(
-            should_dispatch=False,
-            mode="none",
-            reason=f"resume limit reached ({resume_depth}/{max_auto_resumes})",
-            next_resume_depth=next_resume_depth,
-        )
-
-    plan = plan_backfill_run(
-        shard_count=shard_count,
-        qa_first=qa_first,
-        year=year,
-        local_helper_shards_raw=local_helper_shards_raw,
-        resume_run_id=run_id,
-    )
-
-    stalled = sorted(set(plan.gha_shards) & set(stalled_gha_shards or []))
-    if stalled:
-        shard_list = ",".join(str(shard) for shard in stalled)
-        return BackfillAutoRestartPlan(
-            should_dispatch=False,
-            mode="manual-helper",
-            reason=f"missing GitHub shard made no episode progress: {shard_list}",
-            next_resume_depth=next_resume_depth,
-            gha_shards=plan.gha_shards,
-            missing_shards=plan.missing_shards,
-        )
-
-    if plan.gha_shards:
-        shard_list = ",".join(str(shard) for shard in plan.gha_shards)
-        return BackfillAutoRestartPlan(
-            should_dispatch=True,
-            mode="resume",
-            reason=f"missing non-helper shard manifests: {shard_list}",
-            next_resume_depth=next_resume_depth,
-            gha_shards=plan.gha_shards,
-            missing_shards=plan.missing_shards,
-            resume_run_id=run_id,
-        )
-
-    if plan.missing_shards:
-        shard_list = ",".join(str(shard) for shard in plan.missing_shards)
-        return BackfillAutoRestartPlan(
-            should_dispatch=False,
-            mode="waiting-for-helper",
-            reason=f"waiting for local helper shard manifests: {shard_list}",
-            next_resume_depth=next_resume_depth,
-            gha_shards=[],
-            missing_shards=plan.missing_shards,
-        )
-
-    if summary_error_count is None:
-        return BackfillAutoRestartPlan(
-            should_dispatch=True,
-            mode="resume",
-            reason="final summary missing; retry finalize for completed shard set",
-            next_resume_depth=next_resume_depth,
-            gha_shards=[],
-            missing_shards=plan.missing_shards,
-            resume_run_id=run_id,
-        )
-
-    if summary_error_count and summary_error_count > 0:
-        return BackfillAutoRestartPlan(
-            should_dispatch=True,
-            mode="retry-errors",
-            reason=f"manifest set complete but {summary_error_count} error rows remain",
-            next_resume_depth=next_resume_depth,
-            gha_shards=[],
-            missing_shards=plan.missing_shards,
-            seed_run_id=run_id,
-        )
-
-    reason = "no missing non-helper shard manifests"
-    if summary_error_count == 0:
-        reason += " and no error rows remain"
-    return BackfillAutoRestartPlan(
-        should_dispatch=False,
-        mode="none",
-        reason=reason,
-        next_resume_depth=next_resume_depth,
-        gha_shards=[],
-        missing_shards=plan.missing_shards,
-    )
+        return decide(False, f"resume limit reached ({resume_depth}/{max_auto_resumes})", missing)
+    shard_list = ",".join(str(shard) for shard in missing)
+    if set(missing) <= set(stalled_shards or []):
+        return decide(False, f"no progress on unfinished shards: {shard_list}", missing)
+    return decide(True, f"unfinished shards: {shard_list}", missing)
 
 
-def _load_and_validate_shard_manifests(
-    run_id: str, manifests: list[Path]
-) -> list[tuple[Path, ShardManifest]]:
-    if not manifests:
-        raise ValueError("no shard manifests found")
+def stalled_shards(run_id: str) -> list[int]:
+    """Shards whose latest attempt neither finished an episode nor saved a chunk."""
+    try:
+        progress = read_backfill_progress(run_id)
+    except ValueError:
+        return []  # no runner ever reported, so a retry is safe
+    return [s.shard_index for s in progress.shards if not s.complete and s.advanced is False]
 
-    loaded: list[tuple[Path, ShardManifest]] = []
-    shard_count: int | None = None
-    shard_indexes: set[int] = set()
 
-    for manifest_path in sorted(manifests, key=lambda path: str(path)):
-        manifest = ShardManifest.from_path(manifest_path)
-        if manifest.run_id != run_id:
+def validate_manifests(plan: RunPlan, manifests: list[ShardManifest]) -> list[ShardManifestItem]:
+    """Check that the manifests cover exactly this run's worklist, shard by shard."""
+    seen_shards: set[int] = set()
+    items: list[ShardManifestItem] = []
+    for manifest in manifests:
+        if manifest.run_id != plan.run_id:
+            raise ValueError(f"manifest run_id mismatch: {manifest.run_id} != {plan.run_id}")
+        if manifest.shard_count != plan.shard_count:
             raise ValueError(
-                f"manifest run_id mismatch for {manifest_path}: {manifest.run_id} != {run_id}"
+                f"manifest shard_count mismatch: {manifest.shard_count} != {plan.shard_count}"
             )
-        if manifest.shard_count is None:
-            raise ValueError(f"manifest shard_count missing for {manifest_path}")
-        if manifest.shard_count < 1:
-            raise ValueError(
-                f"manifest shard_count must be >= 1 for {manifest_path}: {manifest.shard_count}"
-            )
-        if manifest.shard_index is None:
-            raise ValueError(f"manifest shard_index missing for {manifest_path}")
-        if not 0 <= manifest.shard_index < manifest.shard_count:
-            raise ValueError(
-                f"manifest shard_index out of range for {manifest_path}: "
-                f"{manifest.shard_index} not in 0..{manifest.shard_count - 1}"
-            )
-        if shard_count is None:
-            shard_count = manifest.shard_count
-        elif manifest.shard_count != shard_count:
-            raise ValueError(
-                f"manifest shard_count mismatch for {manifest_path}: "
-                f"{manifest.shard_count} != {shard_count}"
-            )
-        if manifest.shard_index in shard_indexes:
-            raise ValueError(
-                f"duplicate shard_index in shard manifests: {manifest.shard_index}"
-            )
-
-        shard_indexes.add(manifest.shard_index)
-        loaded.append((manifest_path, manifest))
-
-    expected_indexes = set(range(shard_count or 0))
-    missing_indexes = sorted(expected_indexes - shard_indexes)
-    if missing_indexes:
-        missing = ", ".join(str(index) for index in missing_indexes)
-        raise ValueError(f"missing shard manifests for shard_index values: {missing}")
-
-    return loaded
-
-
-def merge_shard_manifests(
-    catalog: Catalog, run_id: str, manifests: list[Path]
-) -> MergeResult:
-    seen: set[str] = set()
-    items_to_apply: list[ShardManifestItem] = []
-    done = 0
-    errors = 0
-    skipped = 0
-
-    for _manifest_path, manifest in _load_and_validate_shard_manifests(run_id, manifests):
-        for item in sorted(manifest.items, key=lambda entry: entry.slug):
-            if item.slug in seen:
-                raise ValueError(f"duplicate slug in shard manifests: {item.slug}")
-            if catalog.get(item.slug) is None:
-                raise ValueError(f"manifest slug not found in catalog: {item.slug}")
-            seen.add(item.slug)
-            items_to_apply.append(item)
-
-    with catalog.connect() as conn:
-        for item in items_to_apply:
-            if item.status == "done":
-                _update_post_in_txn(
-                    conn,
-                    item.slug,
-                    audio_path=item.audio_path,
-                    audio_bytes=item.audio_bytes,
-                    audio_etag=item.audio_etag,
-                    audio_status="done",
-                    audio_error=None,
-                    duration_sec=item.duration_sec,
-                    backfill_run_id=run_id,
-                )
-                done += 1
-            elif item.status == "error":
-                _update_post_in_txn(
-                    conn,
-                    item.slug,
-                    audio_status="error",
-                    audio_error=item.error,
-                )
-                errors += 1
-            else:
-                _update_post_in_txn(
-                    conn,
-                    item.slug,
-                    audio_status="skip",
-                    audio_error=item.error,
-                )
-                skipped += 1
-
-    return MergeResult(run_id=run_id, done=done, errors=errors, skipped=skipped)
+        index = manifest.shard_index
+        if index is None or not 0 <= index < plan.shard_count or index in seen_shards:
+            raise ValueError(f"missing, duplicate or out-of-range shard_index: {index}")
+        seen_shards.add(index)
+        slugs = [item.slug for item in manifest.items]
+        if sorted(slugs) != sorted(plan.shards[index]):
+            raise ValueError(f"shard {index} manifest does not match its assigned worklist")
+        items.extend(manifest.items)
+    if len(seen_shards) != plan.shard_count:
+        raise ValueError("missing shard manifests")
+    return sorted(items, key=lambda item: item.slug)

@@ -33,6 +33,8 @@ from kellblog_audio.review_html import write_review_page
 
 MIN_QA_PASS_FRACTION = 0.5
 MIN_QA_PASS_ARCHIVE = 50
+# Untouched originals of regenerated episodes, kept for rollback.
+ARCHIVE_PREFIX = "archive/voice-v1"
 
 
 def _clean_etag(value: str | None) -> str | None:
@@ -101,6 +103,8 @@ def _upload_done_audio(catalog: Catalog, client, *, settings) -> list[str]:
         local = settings.root / post.audio_path
         if not local.exists():
             continue
+        if post.audio_bytes and local.stat().st_size != post.audio_bytes:
+            continue  # a leftover older render must not replace the published audio
         year = post.year or 1970
         key = f"audio/{year}/{post.slug}.mp3"
         upload_file(client, local, key, "audio/mpeg")
@@ -119,6 +123,9 @@ def _remove_paywalled_audio(catalog: Catalog, client) -> list[str]:
     for post in catalog.list_by_filter(audio_status="paywalled"):
         key = f"audio/{post.year or 1970}/{post.slug}.mp3"
         client.delete_object(Bucket=R2_BUCKET, Key=key)
+        client.delete_object(
+            Bucket=R2_BUCKET, Key=f"{ARCHIVE_PREFIX}/{post.year or 1970}/{post.slug}.mp3"
+        )
         removed.append(post.slug)
     return removed
 
@@ -150,19 +157,15 @@ def publish_site_to_r2(catalog: Catalog, *, upload_audio: bool = True) -> str:
 def _feed_slugs(done_posts) -> list[str]:
     slugs: list[str] = []
     for post in done_posts:
-        report = read_qa_report(post.slug, output_dir=QA_TRANSCRIPTS_DIR)
+        report = read_qa_report(post.slug, output_dir=QA_TRANSCRIPTS_DIR, post=post)
         if report is None or report_accepted(report):
             slugs.append(post.slug)
     return slugs
 
 
-def publish_to_r2(catalog: Catalog, *, upload_audio: bool = True) -> str:
-    client = get_s3_client()
-    settings = get_settings()
-    stamp_missing_audio_bytes(catalog, root=settings.root)
-    catalog.assign_episode_numbers()
-    done_posts = catalog.list_by_filter(audio_status="done")
-    passed_count = sum(1 for post in done_posts if qa_report_passed(post.slug))
+def check_qa_coverage(done_posts) -> None:
+    """Fail closed when most finished episodes have no passing QA report."""
+    passed_count = sum(1 for post in done_posts if qa_report_passed(post.slug, post=post))
     if len(done_posts) >= MIN_QA_PASS_ARCHIVE and passed_count < MIN_QA_PASS_FRACTION * len(
         done_posts
     ):
@@ -170,6 +173,17 @@ def publish_to_r2(catalog: Catalog, *, upload_audio: bool = True) -> str:
             "QA restore looks empty: "
             f"{passed_count}/{len(done_posts)} done episode(s) have passing QA"
         )
+
+
+def publish_to_r2(
+    catalog: Catalog, *, upload_audio: bool = True, mark_published: bool = True
+) -> str:
+    client = get_s3_client()
+    settings = get_settings()
+    stamp_missing_audio_bytes(catalog, root=settings.root)
+    catalog.assign_episode_numbers()
+    done_posts = catalog.list_by_filter(audio_status="done")
+    check_qa_coverage(done_posts)
 
     if upload_audio:
         published_slugs = _upload_done_audio(catalog, client, settings=settings)
@@ -194,20 +208,23 @@ def publish_to_r2(catalog: Catalog, *, upload_audio: bool = True) -> str:
     )
     client.delete_object(Bucket=R2_BUCKET, Key=tmp_key)
 
-    for slug in published_slugs:
-        catalog.mark_feed_published(slug)
+    if mark_published:
+        for slug in published_slugs:
+            catalog.mark_feed_published(slug)
 
     return f"{PUBLIC_BASE_URL}/feed.xml"
 
 
-def _latest_catalog_key(client) -> str | None:
-    prefix = "backup/catalog-"
-    resp = client.list_objects_v2(Bucket=R2_BUCKET, Prefix=prefix)
-    contents = resp.get("Contents") or []
-    if not contents:
-        return None
-    latest = sorted(contents, key=lambda x: x["Key"])[-1]
-    return latest["Key"]
+def _latest_backup_key(client, prefix: str) -> str | None:
+    """Newest dated backup under prefix (keys sort by date), across every listing page."""
+    keys: list[str] = []
+    token: dict[str, str] = {}
+    while True:
+        resp = client.list_objects_v2(Bucket=R2_BUCKET, Prefix=prefix, **token)
+        keys.extend(item["Key"] for item in resp.get("Contents") or [])
+        if not resp.get("IsTruncated"):
+            return max(keys, default=None)
+        token = {"ContinuationToken": resp["NextContinuationToken"]}
 
 
 @contextmanager
@@ -243,24 +260,15 @@ def _catalog_sidecar_paths(path: Path) -> tuple[Path, Path]:
     )
 
 
-def _latest_qa_key(client) -> str | None:
-    prefix = "backup/qa-reports-"
-    resp = client.list_objects_v2(Bucket=R2_BUCKET, Prefix=prefix)
-    contents = resp.get("Contents") or []
-    if not contents:
-        return None
-    latest = sorted(contents, key=lambda x: x["Key"])[-1]
-    return latest["Key"]
-
-
-def backup_qa_reports(key: str | None = None) -> str:
+def backup_qa_reports(key: str | None = None, *, source_dir: Path | None = None) -> str:
     client = get_s3_client()
     resolved_key = key or f"backup/qa-reports-{datetime.now(timezone.utc):%Y-%m-%d}.zip"
-    QA_TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    reports = source_dir or QA_TRANSCRIPTS_DIR
+    reports.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         archive = Path(tmp) / "qa-reports.zip"
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for path in sorted(QA_TRANSCRIPTS_DIR.glob("*.qa.json")):
+            for path in sorted(reports.glob("*.qa.json")):
                 zf.write(path, arcname=path.name)
         client.upload_file(
             str(archive),
@@ -273,7 +281,7 @@ def backup_qa_reports(key: str | None = None) -> str:
 
 def restore_qa_reports(key: str | None = None) -> bool:
     client = get_s3_client()
-    resolved_key = key or _latest_qa_key(client)
+    resolved_key = key or _latest_backup_key(client, "backup/qa-reports-")
     if not resolved_key:
         return False
     QA_TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -293,7 +301,7 @@ def restore_qa_reports(key: str | None = None) -> bool:
 def restore_catalog(catalog: Catalog, key: str | None = None) -> bool:
     """Download latest backup catalog from R2 if exists."""
     client = get_s3_client()
-    resolved_key = key or _latest_catalog_key(client)
+    resolved_key = key or _latest_backup_key(client, "backup/catalog-")
     if not resolved_key:
         return False
     catalog.path.parent.mkdir(parents=True, exist_ok=True)
