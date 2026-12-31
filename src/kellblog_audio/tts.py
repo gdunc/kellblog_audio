@@ -407,8 +407,14 @@ def _merge_fragments(chunks: list[tuple[str, str]], max_chars: int) -> list[str]
     return [piece.strip() for _sep, piece in out]
 
 
+# WordPress embeds left in the post text, e.g. "[slideshare id=1 and doc=x]". Dropped here
+# rather than at ingest so posts already in the catalog are covered too.
+_EMBED_CODE = re.compile(r"\[/?(?:slideshare|scribd|vimeo|youtube)\b[^\]]*\]", re.I)
+
+
 def chunk_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
     """Pack whole sentences into chunks; never cut a word to make one fit."""
+    text = _EMBED_CODE.sub("\n\n", text)
     text = re.sub(r"\n[ \t]*\n\s*", "\n\n", text.strip())
     if not text:
         return [""]

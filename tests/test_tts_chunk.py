@@ -201,3 +201,22 @@ def test_tempo_is_applied_at_mp3_export_only(tmp_path, monkeypatch, tempo, expec
     tts.merge_audio_parts([tmp_path / "a.wav", tmp_path / "b.wav"], tmp_path / "o.mp3", title="t")
 
     assert [a for cmd in commands for a in cmd if a.startswith("atempo")] == expected
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "[slideshare id=1549490 and doc=vcnonadmissions-090608115036-phpapp02]",
+        "[scribd id=21362630 key=key-2aawco48dmd4cge7k8pt mode=list]",
+        "[vimeo 262585174 w=640 h=360]",
+    ],
+)
+def test_chunk_drops_embed_codes_so_they_are_not_read_aloud(code):
+    assert chunk_text(f"Here it is.\n\n{code}One of the many.", max_chars=500) == [
+        "Here it is.\n\nOne of the many."
+    ]
+
+
+def test_chunk_keeps_editorial_brackets():
+    text = "They invest in [technology] startups for two reasons: [a] money and [sic] fame."
+    assert chunk_text(text, max_chars=500) == [text]
