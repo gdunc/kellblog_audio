@@ -23,15 +23,14 @@ from kellblog_audio.config import (
     get_settings,
 )
 from kellblog_audio.distributed_backfill import (
+    baseline_catalog_key,
+    create_run_plan,
+    final_catalog_key,
     read_backfill_progress,
-    create_backfill_baseline,
-    prepare_backfill_baseline,
-    merge_shard_manifests,
-    seed_backfill_baseline_from_local_catalog,
-    seed_backfill_baseline_from_run_catalog,
 )
 from kellblog_audio.maintenance import reset_generated_audio
 from kellblog_audio.ingest import ingest_all
+from kellblog_audio.promote import finalize_run, rollback_run
 from kellblog_audio.publish import (
     backup_catalog,
     backup_qa_reports,
@@ -48,7 +47,7 @@ from kellblog_audio.qa import (
     waive_qa_report,
 )
 from kellblog_audio.review_html import collect_review_items, write_review_page
-from kellblog_audio.synthesize import synthesize_batch, synthesize_preview
+from kellblog_audio.synthesize import synthesize_batch, synthesize_preview, synthesize_shard
 from kellblog_audio.tts import list_available_providers
 
 app = typer.Typer(
@@ -86,9 +85,9 @@ def _catalog() -> Catalog:
 def _run_scoped_catalog_key(run_id: str, kind: str) -> str:
     normalized = kind.lower()
     if normalized == "baseline":
-        return f"backfill/runs/{run_id}/baseline/catalog.sqlite"
+        return baseline_catalog_key(run_id)
     if normalized == "final":
-        return f"backfill/runs/{run_id}/catalog/final.sqlite"
+        return final_catalog_key(run_id)
     raise typer.BadParameter("--kind must be baseline or final")
 
 
@@ -146,26 +145,19 @@ def synthesize(
     shard: Optional[str] = typer.Option(
         None, "--shard", help="Parallel worker shard as i/N, e.g. 0/2 and 1/2"
     ),
-    run_id: Optional[str] = typer.Option(None, "--run-id", help="Distributed backfill run id"),
-    upload_r2: bool = typer.Option(
+    max_minutes: Optional[float] = typer.Option(
+        None,
+        "--max-minutes",
+        help="Stop cleanly after this long; unfinished episodes stay pending",
+    ),
+    r2_chunks: bool = typer.Option(
         False,
-        "--upload-r2",
-        help="Upload completed MP3s to canonical R2 audio keys",
-    ),
-    manifest_out: Optional[Path] = typer.Option(
-        None,
-        "--manifest-out",
-        help="Write shard manifest JSON locally",
-    ),
-    manifest_r2_key: Optional[str] = typer.Option(
-        None,
-        "--manifest-r2-key",
-        help="Upload shard manifest JSON to this R2 key",
+        "--r2-chunks",
+        help="Save finished chunks in R2 so a stopped episode resumes next run",
     ),
 ) -> None:
     """Run TTS for matching posts."""
     shard_index = shard_count = None
-    manifest_enabled = manifest_out is not None or manifest_r2_key is not None
     if shard:
         try:
             i_str, n_str = shard.split("/")
@@ -174,8 +166,6 @@ def synthesize(
             raise typer.BadParameter("--shard must be i/N, e.g. 0/2") from exc
         if not (0 <= shard_index < shard_count):
             raise typer.BadParameter("--shard i must satisfy 0 <= i < N")
-    if manifest_enabled and shard_index is None:
-        raise typer.BadParameter("--shard is required when writing shard manifests")
     cat = _catalog()
     ok, err = synthesize_batch(
         cat,
@@ -188,10 +178,8 @@ def synthesize(
         shard_index=shard_index,
         shard_count=shard_count,
         qa_first=qa_first,
-        run_id=run_id,
-        manifest_out=manifest_out,
-        manifest_r2_key=manifest_r2_key,
-        upload_r2=upload_r2,
+        max_minutes=max_minutes,
+        r2_chunks=r2_chunks,
         progress=console.print,
     )
     console.print(f"Done: {ok} ok, {err} errors (provider={provider or TTS_PROVIDER})")
@@ -555,6 +543,8 @@ def restore_catalog_cmd(
         console.print(f"Restored catalog to {cat.path}")
     else:
         console.print("No backup found in R2")
+        # Carrying on with an empty catalog would publish a nearly empty feed.
+        raise typer.Exit(code=1)
 
 
 @app.command("backup-catalog")
@@ -590,86 +580,71 @@ def backup_qa_cmd(
     console.print(f"Backed up QA reports to s3://{uploaded_key}")
 
 
-@app.command("create-backfill-baseline")
-def create_backfill_baseline_cmd(
-    run_id: str = typer.Option(..., "--run-id", help="Distributed backfill run id"),
-    resume_existing: bool = typer.Option(
-        False,
-        "--resume-existing",
-        help="Require an existing run-scoped baseline instead of recreating it",
-    ),
+@app.command("plan-backfill")
+def plan_backfill_cmd(
+    run_id: str = typer.Option(..., "--run-id", help="New regeneration run id"),
+    years: str = typer.Option("", "--years", help="e.g. 2025-2026 or 2024; blank = all"),
+    slugs: str = typer.Option("", "--slugs", help="Comma-separated slugs"),
+    shard_count: int = typer.Option(38, "--shard-count"),
 ) -> None:
-    """Run ingest and upload a run-scoped baseline catalog."""
-    if resume_existing:
-        key = prepare_backfill_baseline(_catalog_uninitialized(), run_id, resume=True)
-    else:
-        key = create_backfill_baseline(_catalog(), run_id)
-    console.print(f"Backed up to s3://{key}")
-
-
-@app.command("seed-backfill-baseline")
-def seed_backfill_baseline_cmd(
-    run_id: str = typer.Option(..., "--run-id", help="Distributed backfill run id"),
-    from_run_id: Optional[str] = typer.Option(
-        None,
-        "--from-run-id",
-        help="Seed a fresh run from a prior run-scoped catalog in R2",
-    ),
-    from_kind: str = typer.Option(
-        "final",
-        "--from-kind",
-        help="baseline | final",
-    ),
-    retry_errors: bool = typer.Option(
-        False,
-        "--retry-errors/--keep-errors",
-        help="Mark error rows stale so synthesize --pending retries them",
-    ),
-) -> None:
-    """Seed a run baseline from local done audio or a prior run-scoped catalog."""
-    if from_run_id:
-        result = seed_backfill_baseline_from_run_catalog(
-            _catalog_uninitialized(),
-            run_id,
-            from_run_id,
-            source_kind=from_kind,
-            retry_errors=retry_errors,
-        )
-    else:
-        result = seed_backfill_baseline_from_local_catalog(
-            _catalog(),
-            run_id,
-            retry_errors=retry_errors,
-        )
-    message = (
-        f"Uploaded {result.uploaded} local done episodes and backed up s3://{result.baseline_key}"
-    )
-    if result.requeued_errors:
-        message += f" (requeued {result.requeued_errors} error episodes)"
-    console.print(message)
-
-
-@app.command("merge-shard-manifests")
-def merge_shard_manifests_cmd(
-    run_id: str = typer.Option(..., "--run-id", help="Distributed backfill run id"),
-    manifest_dir: Path = typer.Option(
-        ...,
-        "--manifest-dir",
-        help="Directory containing shard manifest JSON files",
-        exists=True,
-        file_okay=False,
-        dir_okay=True,
-    ),
-) -> None:
-    """Merge shard manifest results into the local catalog."""
-    result = merge_shard_manifests(
-        _catalog(),
-        run_id,
-        sorted(manifest_dir.glob("*.json")),
+    """Fix a run's worklist and shards, starting from the latest live catalog."""
+    plan = create_run_plan(
+        _catalog_uninitialized(), run_id, shard_count=shard_count, years=years, slugs=slugs
     )
     console.print(
-        f"Merged {result.done} done / {result.errors} errors / {result.skipped} skipped"
+        f"Run {plan.run_id}: {len(plan.posts)} episodes in {plan.shard_count} shards"
     )
+    if plan.ineligible:
+        console.print("Nothing to do for: " + ", ".join(plan.ineligible))
+
+
+@app.command("backfill-shard")
+def backfill_shard_cmd(
+    run_id: str = typer.Option(..., "--run-id"),
+    shard: int = typer.Option(..., "--shard", help="Shard index"),
+    max_minutes: Optional[float] = typer.Option(None, "--max-minutes"),
+) -> None:
+    """Render one shard of a run into the run's staging area (restore baseline first)."""
+    complete = synthesize_shard(
+        _catalog(), run_id, shard, max_minutes=max_minutes, progress=console.print
+    )
+    console.print("shard complete" if complete else "shard paused; resume the run")
+
+
+@app.command("finalize-backfill")
+def finalize_backfill_cmd(
+    run_id: str = typer.Option(..., "--run-id"),
+    publish: bool = typer.Option(
+        False, "--publish/--no-publish", help="Replace live audio and republish the feed"
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Print what publishing would do; write nothing"
+    ),
+) -> None:
+    """Validate a run's staged audio and optionally promote it to the live podcast."""
+    finalize_run(run_id, publish=publish, dry_run=dry_run, log=console.print)
+
+
+@app.command("rollback-backfill")
+def rollback_backfill_cmd(
+    run_id: str = typer.Option(..., "--run-id"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Print actions; write nothing"),
+) -> None:
+    """Restore the audio and catalog rows a published run replaced."""
+    rollback_run(run_id, dry_run=dry_run, log=console.print)
+
+
+@app.command("warm-models")
+def warm_models_cmd() -> None:
+    """Download the TTS and Whisper models so CI can cache them."""
+    from chatterbox.tts import ChatterboxTTS
+    from pywhispercpp.model import Model
+
+    from kellblog_audio import config
+
+    ChatterboxTTS.from_pretrained("cpu")
+    Model(getattr(config, "WHISPER_MODEL_NAME", "small.en-q8_0"))
+    console.print("models ready")
 
 
 @app.command("progress-backfill")

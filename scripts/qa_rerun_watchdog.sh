@@ -123,10 +123,10 @@ while true; do
 
   log "─────────────────────────────────────────"
   log "Remaining: $REMAINING  next=$slug"
-  log "Command: uv run kellblog-audio synthesize --all --slug $slug --force --upload-r2"
+  log "Command: uv run kellblog-audio synthesize --all --slug $slug --force"
 
   START_TS=$(date +%s)
-  uv run kellblog-audio synthesize --all --slug "$slug" --force --upload-r2 2>&1 | tee -a "$LOG_FILE"
+  uv run kellblog-audio synthesize --all --slug "$slug" --force 2>&1 | tee -a "$LOG_FILE"
   EXIT="${PIPESTATUS[0]}"
   ELAPSED=$(( $(date +%s) - START_TS ))
 

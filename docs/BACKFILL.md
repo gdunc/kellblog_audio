@@ -2,78 +2,91 @@
 
 ~778 posts, ~117 hours of audio, ~8–12 GB MP3 at 128 kbps mono.
 
-## Default flow: distributed GitHub Actions
+## Regenerating the archive (GitHub Actions)
 
-Use `.github/workflows/backfill-distributed.yml` as the default archive path.
+`.github/workflows/backfill-distributed.yml` re-renders episodes in the current voice
+(`config.VOICE_PROFILE`) on free public runners and, only if asked, puts them live.
 
-- Dispatch with the default inputs unless you have a specific reason to change them: `shard_count=72`, `qa_first=0`, blank `year`, blank `local_helper_shards`, blank `resume_run_id`, `auto_resume=1`.
-- The default path uses free public GitHub-hosted Ubuntu runners and keeps **Chatterbox** as the synthesis model.
-- `prepare` creates `backfill/runs/<run_id>/baseline/catalog.sqlite`.
-- Each shard runner restores that baseline, runs `synthesize --pending --run-id <run_id> --shard i/N --upload-r2`, and uploads a shard manifest to `backfill/runs/<run_id>/manifests/`.
-- `finalize` restores the same baseline, validates that every shard manifest exists exactly once, merges them, runs `uv run kellblog-audio publish --skip-audio`, uploads `backfill/runs/<run_id>/catalog/final.sqlite`, and writes `backfill/runs/<run_id>/reports/summary.json`.
-- If a run ends with missing non-helper shard manifests, `auto-restart` dispatches a continuation attempt with the same logical `run_id` and only the missing GitHub-hosted shard indexes.
+A run's worklist is every post in the **latest live catalog** (plus newly ingested posts)
+that has text, is not paywalled or skipped, and is not already in the current voice,
+narrowed by `years` or `slugs`. The worklist and shard assignment are saved in
+`backfill/runs/<run_id>/plan.json`, so resumes are identical.
 
-This path does **not** require pre-existing local audio. The shard jobs upload only the MP3s they synthesize for that run.
-
-### Seed a run from existing local completed audio
-
-If your local catalog already has completed episodes, promote them first so GitHub runners do not re-synthesize them:
-
-```bash
-uv run kellblog-audio seed-backfill-baseline --run-id <run_id>
-```
-
-That command:
-
-- refreshes the local catalog via ingest
-- uploads every local `audio_status=done` MP3 to canonical R2 audio keys
-- stamps `audio_etag` and `backfill_run_id=<run_id>` into the local catalog
-- uploads `backfill/runs/<run_id>/baseline/catalog.sqlite`
-
-Then dispatch the workflow with `resume_run_id=<run_id>` so `prepare` restores that seeded baseline instead of overwriting it.
-
-### Resume-aware continuation
-
-- `resume_run_id=<run_id>` tells the workflow to keep the same logical run and schedule only shard indexes whose manifests are still missing in `backfill/runs/<run_id>/manifests/`.
-- Completed shard manifests are reused across attempts; timed-out shards rerun from the start of that shard.
-- `auto_resume=1` enables automatic continuation from within the workflow itself.
-- `resume_depth` and `max_auto_resumes` are internal safety controls to prevent infinite restart loops.
-- GitHub-hosted jobs have a six-hour ceiling. If a missing GitHub shard completed zero episodes, `auto-restart` stops instead of repeatedly rerunning it; reserve that shard for a local helper or use a runner without that limit.
-- When the only missing manifests belong to local helper shards, `auto-restart` waits for those manifests instead of dispatching empty continuation runs.
-
-## Optional local Mac helper shard
-
-Hybrid mode is optional acceleration. Leave `local_helper_shards` empty unless you want to reserve a shard for a local M-series Mac.
-
-1. Dispatch the workflow with `local_helper_shards` set to the shard indexes you will run locally, for example `0`.
-2. Wait for the `prepare` job to finish and copy the `run_id` from its job summary.
-3. On the Mac, use a clean checkout/worktree of the same branch/commit. Do **not** commit or push unrelated changes as part of the helper run.
-4. Before running `restore-catalog` or `synthesize --upload-r2`, make sure the Mac already has working local `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `R2_BUCKET` configured.
-5. Restore the run baseline locally before synthesizing:
+| Input | Default | Meaning |
+|---|---|---|
+| `years` | blank (all) | `2025-2026`, `2024`, `2009,2011` |
+| `slugs` | blank | comma-separated, for pilots |
+| `publish` | `false` | replace live audio and republish the feed |
+| `shard_count` | `38` | maximum parallel shards, balanced by text length |
+| `resume_run_id` | blank | continue or publish an existing run |
+| `auto_resume`, `max_auto_resumes` | `true`, `10` | continue unfinished shards automatically |
 
 ```bash
-uv sync --frozen --extra chatterbox
-uv run kellblog-audio restore-catalog --run-id <run_id> --kind baseline
+# Pilot: render and stage, change nothing live
+gh workflow run backfill-distributed.yml --ref <branch> \
+  -f slugs=slug-one,slug-two -f publish=false
+
+# Approve a staged run: nothing is rendered again
+gh workflow run backfill-distributed.yml --ref <branch> \
+  -f resume_run_id=<run_id> -f publish=true
+
+# A batch that goes live when it finishes
+gh workflow run backfill-distributed.yml --ref main -f years=2025-2026 -f publish=true
 ```
 
-6. Run exactly one local MPS shard using the same `N` and optional `--year` as the workflow dispatch:
+The run ID and a per-episode table (QA result, retries, audio and wall minutes, plus a
+best-effort list to listen to) are in the job summaries. The same data is saved to
+`backfill/runs/<run_id>/reports/summary.json`. Staged audio is at
+`<public URL>/backfill/runs/<run_id>/audio/<year>/<slug>.mp3`.
+
+### Long episodes and failures
+
+- Shards stop at 5h15m. Finished chunks are saved as FLAC under the run, and
+  `auto-restart` dispatches a continuation. It stops if an attempt neither finished an
+  episode nor saved a new chunk.
+- An episode that errors keeps its old audio. It stays in the old voice, so the next run
+  over the same years picks it up.
+- A failed `finalize` is not retried automatically. Read the error, then "Re-run failed
+  jobs"; every step is safe to repeat.
+
+### What publishing does
+
+1. Checks every manifest and staged file, then builds the new feed and refuses to continue
+   if any GUID would disappear.
+2. Snapshots the catalog and QA reports to `backfill/runs/<run_id>/catalog/`.
+3. Copies each live MP3 to `archive/voice-v1/` (never overwriting an existing copy), then
+   copies the staged MP3 over it.
+4. Updates only this run's rows in the latest catalog, publishes the feed, backs up.
+5. Deletes the staged audio.
+
+Posts whose text changed since the run started are not promoted and are listed.
+Publishing and the nightly sync share the `live-catalog` concurrency group.
+
+Preview it from a machine with R2 credentials:
+`uv run kellblog-audio finalize-backfill --run-id <run_id> --dry-run`.
+
+### Rollback
 
 ```bash
-export KELLBLOG_TTS_PROVIDER=chatterbox
-export KELLBLOG_CHATTERBOX_DEVICE=auto
-uv run kellblog-audio synthesize --pending \
-  --run-id <run_id> \
-  --shard 0/N \
-  --upload-r2 \
-  --manifest-out artifacts/local-shard-0.json \
-  --manifest-r2-key backfill/runs/<run_id>/manifests/shard-0-of-N.json
+uv run kellblog-audio rollback-backfill --run-id <run_id> --dry-run
+uv run kellblog-audio rollback-backfill --run-id <run_id>
 ```
 
-On Apple Silicon, `auto` selects the Metal/MPS GPU path when PyTorch reports it as available. Verify once with `uv run python -c 'import torch; print(torch.backends.mps.is_available())'`.
+Restores the archived audio and this run's catalog rows, then republishes. Audio that
+changed after the run is left alone. New episodes with no earlier audio stay. Run it when
+the nightly sync is not running (it starts at 06:17 UTC); local commands do not take the
+concurrency lock. Afterwards run `gh workflow run sync-podcast.yml` to rebuild the
+listening page with the repository's subscribe-button variables.
 
-7. Do **not** run multiple local MPS shards at once; one MPS worker is still the recommended Mac mode.
-8. Do **not** manually bulk-upload `output/audio/`, and do **not** publish unrelated pre-existing local audio. Let `synthesize --upload-r2` upload only the helper shard's newly generated files, and let workflow `finalize` handle `publish --skip-audio`.
-9. If `finalize` already failed waiting for the reserved helper manifest, rerun only the failed `finalize` job after the helper shard finishes uploading its manifest.
+After regenerating, old MP3s in a local `output/audio/` no longer match the catalog;
+`publish` skips files whose size differs from the catalog's.
+
+## Quality checks
+
+`synthesize` checks every chunk and the whole episode with Whisper, regenerates bad
+chunks, and publishes the best attempt as `best_effort` if retries run out. The nightly
+job uses the same path, saves chunks to R2 so a very long post can finish the next night,
+and posts best-effort episodes to Slack.
 
 ## Local-only fallback commands
 

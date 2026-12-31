@@ -11,6 +11,12 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    # Shared with the backfill's publishing job: only one may rewrite the live catalog.
+    concurrency:
+      group: live-catalog
+      cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@v5
 
@@ -20,10 +26,18 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y espeak-ng ffmpeg
 
       - name: Install Python package
-        run: uv sync --frozen --extra chatterbox
+        run: uv sync --frozen --extra chatterbox --extra qa
+
+      - name: Cache models
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cache/huggingface
+            ~/.local/share/pywhispercpp/models
+          key: tts-models-${{ runner.os }}-v1
 
       - name: Restore catalog from R2
-        run: uv run kellblog-audio restore-catalog || true
+        run: uv run kellblog-audio restore-catalog
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -31,7 +45,7 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
 
       - name: Restore QA reports from R2
-        run: uv run kellblog-audio restore-qa || true
+        run: uv run kellblog-audio restore-qa
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -44,8 +58,14 @@ jobs:
           SLACK_WEBHOOK_URL_KELLBLOG: ${{ secrets.SLACK_WEBHOOK_URL_KELLBLOG }}
 
       - name: Synthesize pending
-        run: uv run kellblog-audio synthesize --pending
+        # A very long post stops at 5h15m with its chunks saved and finishes tomorrow.
+        run: uv run kellblog-audio synthesize --pending --max-minutes 315 --r2-chunks
         env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          SLACK_WEBHOOK_URL_KELLBLOG: ${{ secrets.SLACK_WEBHOOK_URL_KELLBLOG }}
           KELLBLOG_TTS_PROVIDER: chatterbox
           KELLBLOG_CHATTERBOX_EXAGGERATION: "0.4"
           KELLBLOG_CHATTERBOX_DEVICE: cpu
