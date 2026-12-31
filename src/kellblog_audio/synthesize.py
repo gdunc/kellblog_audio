@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import resource
 import shutil
 import signal
 import tempfile
 import threading
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -32,12 +34,19 @@ def _handle_stop_signal(signum: int, _frame: object) -> None:
 
 signal.signal(signal.SIGTERM, _handle_stop_signal)
 
-from kellblog_audio.catalog import Catalog
+from kellblog_audio import qa
+from kellblog_audio.catalog import Catalog, PostRow
+from kellblog_audio.chunk_store import ChunkStore, SynthesisPaused
+from kellblog_audio.chunk_qa import TRUNCATION_SEC
 from kellblog_audio.config import (
     AUDIO_DIR,
+    AUDIO_TEMPO,
     DATA_DIR,
+    EPISODE_QA_ROUNDS,
     MAX_AUDIO_BODY_WPM,
     OUTPUT_DIR,
+    QA_TRANSCRIPTS_DIR,
+    VOICE_PROFILE,
     get_settings,
 )
 from kellblog_audio.distributed_backfill import (
@@ -52,10 +61,17 @@ from kellblog_audio.intro_outro import SPOKEN_OUTRO, spoken_intro
 from kellblog_audio.publish import get_s3_client, upload_bytes, upload_file
 from kellblog_audio.qa import qa_post_audio, queue_audio_rerun
 from kellblog_audio.tts import (
+    ChunkResult,
     TTSProvider,
+    _resolve_reference_voice,
+    chunk_qa_enabled,
+    chunk_text,
     get_provider,
+    max_chunk_chars_for_provider,
     merge_audio_parts,
+    synthesize_chunk_with_qa,
     synthesize_text_to_wav,
+    wav_duration,
     wav_to_mp3,
 )
 
@@ -174,6 +190,265 @@ def _progress_payload(
     return progress.to_json()
 
 
+def _reference_digest(provider: TTSProvider) -> str:
+    """Identify the reference clip by content, so keys match across machines."""
+    ref = getattr(provider, "reference_voice_url", None)
+    if not ref:
+        return "builtin"
+    path = _resolve_reference_voice(str(ref))
+    return qa.file_sha256(path) if path else "builtin"
+
+
+def chunk_key(provider: TTSProvider, position: int, text: str) -> str:
+    identity = json.dumps(
+        [
+            provider.name,
+            str(getattr(provider, "voice", "")),
+            str(getattr(provider, "exaggeration", "")),
+            str(getattr(provider, "cfg_weight", "")),
+            _reference_digest(provider),
+            VOICE_PROFILE,
+            position,
+            text,
+        ]
+    )
+    return f"{position:04d}-{hashlib.sha256(identity.encode('utf-8')).hexdigest()[:32]}"
+
+
+class _EpisodeRender:
+    """The chunk WAVs of one episode: rendered, reused, and re-rendered."""
+
+    def __init__(
+        self,
+        provider: TTSProvider,
+        texts: list[str],
+        work_dir: Path,
+        store: ChunkStore | None,
+        should_stop: Callable[[], bool] | None,
+    ) -> None:
+        self.provider = provider
+        self.texts = texts
+        self.work_dir = work_dir
+        self.store = store
+        self.should_stop = should_stop
+        self.wavs = [work_dir / f"part_{i:04d}.wav" for i in range(len(texts))]
+        self.results = [ChunkResult() for _ in texts]
+        self.keys = (
+            [chunk_key(provider, i, t) for i, t in enumerate(texts)] if store else []
+        )
+
+    def check_stop(self) -> None:
+        if self.should_stop and self.should_stop():
+            raise SynthesisPaused("stop requested; finished chunks are saved")
+
+    def render_all(self) -> None:
+        for i in range(len(self.texts)):
+            if self.store and self.store.get(self.keys[i], self.wavs[i]):
+                self.results[i] = self._load_stats(self.keys[i])
+                continue
+            self.render(i)
+
+    def render(self, i: int, *, round_number: int = 0) -> None:
+        self.check_stop()
+        previous = self.results[i].attempts if round_number else 0
+        result = synthesize_chunk_with_qa(
+            self.provider, self.texts[i], self.wavs[i], seed_offset=round_number
+        )
+        result.attempts += previous
+        self.results[i] = result
+        if self.store:
+            # Stats first: a chunk counts as saved only once its audio is there.
+            self._save_json(f"{self.keys[i]}-stats", asdict(result))
+            self.store.put(self.keys[i], self.wavs[i])
+
+    def _save_json(self, key: str, payload: object) -> None:
+        path = self.work_dir / f"{key}.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        self.store.put(key, path)
+
+    def _load_json(self, key: str) -> dict:
+        path = self.work_dir / f"{key}.json"
+        if not self.store or not self.store.get(key, path):
+            return {}
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+    def _load_stats(self, key: str) -> ChunkResult:
+        saved = self._load_json(f"{key}-stats")
+        if not saved:
+            return ChunkResult()
+        saved["reasons"] = tuple(saved.get("reasons", ()))
+        return ChunkResult(**saved)
+
+    def _rounds_key(self) -> str:
+        return "rounds-" + hashlib.sha256("".join(self.keys).encode()).hexdigest()[:32]
+
+    def rounds_done(self) -> int:
+        return int(self._load_json(self._rounds_key()).get("rounds", 0)) if self.store else 0
+
+    def save_rounds(self, rounds: int) -> None:
+        if self.store:
+            self._save_json(self._rounds_key(), {"rounds": rounds})
+
+    def capped(self) -> list[int]:
+        return [
+            i
+            for i, wav in enumerate(self.wavs)
+            if (wav_duration(wav) or 0.0) >= TRUNCATION_SEC
+        ]
+
+    def windows(self) -> list[tuple[float, float]] | None:
+        """Where each chunk sits in the sped-up MP3."""
+        windows, start = [], 0.0
+        for wav in self.wavs:
+            duration = wav_duration(wav)
+            if duration is None:
+                return None
+            windows.append((start, duration / AUDIO_TEMPO))
+            start += duration / AUDIO_TEMPO
+        return windows
+
+    def snapshot(self, name: str) -> list[tuple[Path, ChunkResult]]:
+        folder = self.work_dir / name
+        folder.mkdir(exist_ok=True)
+        saved = []
+        for wav, result in zip(self.wavs, self.results):
+            copy = folder / wav.name
+            shutil.copy(wav, copy)
+            saved.append((copy, result))
+        return saved
+
+    def restore(self, saved: list[tuple[Path, ChunkResult]]) -> None:
+        for i, (copy, result) in enumerate(saved):
+            shutil.copy(copy, self.wavs[i])
+            self.results[i] = result
+
+
+def _render_episode(
+    post: PostRow,
+    slug: str,
+    provider: TTSProvider,
+    intro: str,
+    out_path: Path,
+    *,
+    report_path: Path,
+    chunk_store: ChunkStore | None,
+    should_stop: Callable[[], bool] | None,
+) -> int:
+    """Chunk-by-chunk render with strict QA of the chunks and of the finished file."""
+    use_qa = chunk_qa_enabled(provider)
+    if use_qa:
+        qa.ensure_local_whisper_ready()
+    limit = max_chunk_chars_for_provider(provider)
+    texts = [
+        chunk
+        for part in (intro, post.text, SPOKEN_OUTRO)
+        if part and part.strip()
+        for chunk in chunk_text(part, max_chars=limit)
+    ]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        render = _EpisodeRender(provider, texts, work, chunk_store, should_stop)
+
+        def assemble() -> int:
+            return merge_audio_parts(
+                render.wavs, out_path, title=post.title or slug, track=post.episode_in_season
+            )
+
+        render.render_all()
+        duration = assemble()
+        if not use_qa:
+            try:
+                validate_audio_duration(post, duration)
+            except RuntimeError:
+                out_path.unlink(missing_ok=True)
+                raise
+            return duration
+
+        rounds = render.rounds_done()
+        best: tuple | None = None
+        while True:
+            render.check_stop()
+            check = qa.check_episode_audio(
+                out_path, texts, output_dir=work, output_stem="episode",
+                windows=render.windows(),
+            )
+            for i in render.capped():
+                check.bad_segments.setdefault(i, []).append("hit the 40s cap")
+            try:
+                validate_audio_duration(post, duration)
+                too_fast = None
+            except RuntimeError as exc:
+                too_fast = str(exc)
+            badness = (bool(too_fast), check.lost_words)
+            if best is None or badness <= best[0]:
+                best = (badness, check, too_fast, duration, render.snapshot(f"round{rounds}"))
+            if (check.passed and not too_fast) or rounds >= EPISODE_QA_ROUNDS:
+                break
+            rounds += 1
+            for i in sorted(check.bad_segments) or range(len(texts)):
+                render.render(i, round_number=rounds)
+            render.save_rounds(rounds)
+            duration = assemble()
+
+        if best[1] is not check:
+            # A later round came out worse than an earlier one; ship the earlier one.
+            _, check, too_fast, _, saved = best
+            render.restore(saved)
+            duration = assemble()
+
+        transcript_path = report_path.with_name(report_path.name.replace(".qa.json", ".txt"))
+        transcript_path.parent.mkdir(parents=True, exist_ok=True)
+        transcript_path.write_text(check.transcript, encoding="utf-8")
+
+        failures = [
+            {
+                "chunk": i,
+                "stage": "episode",
+                "reasons": check.bad_segments[i],
+                "text": texts[i][:200],
+            }
+            for i in sorted(check.bad_segments)
+        ]
+        failures += [
+            {"chunk": i, "stage": "chunk", "reasons": list(r.reasons), "text": texts[i][:200]}
+            for i, r in enumerate(render.results)
+            if r.passed is False
+        ]
+        messages = [r for i in sorted(check.bad_segments) for r in check.bad_segments[i]]
+        if too_fast:
+            messages.append(too_fast)
+        result = qa.strict_result(
+            post.text,
+            check,
+            duration_sec=duration,
+            intro_text=intro,
+            failures=messages,
+        )
+        best_effort = not result.passed
+        result.auto_rerun = False  # every automatic retry has already been spent
+        extra: dict[str, object] = {
+            "best_effort": best_effort,
+            "chunks_total": len(texts),
+            "chunk_retries": sum(r.attempts - 1 for r in render.results),
+            "chunk_attempts": sum(r.attempts for r in render.results),
+            "chunks_failed": sum(r.passed is False for r in render.results),
+            "episode_rounds": rounds,
+            "failures": failures,
+        }
+        if best_effort:
+            extra["waived"] = True
+            extra["waived_reason"] = "best effort after automatic retries: " + result.reason[:300]
+        qa.write_episode_report(
+            report_path, result, audio_path=out_path, voice_profile=VOICE_PROFILE, **extra
+        )
+        return duration
+
+
 def synthesize_post(
     catalog: Catalog,
     slug: str,
@@ -183,7 +458,10 @@ def synthesize_post(
     provider: TTSProvider | None = None,
     output_path: Path | None = None,
     update_catalog: bool = True,
+    chunk_store: ChunkStore | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> Path | None:
+    """Render one episode. Raises SynthesisPaused if should_stop asks between chunks."""
     post = catalog.get(slug)
     if not post or not post.text:
         raise ValueError(f"Post {slug} not ingested or has no text")
@@ -202,30 +480,51 @@ def synthesize_post(
         provider = get_provider(provider_name)
     intro = spoken_intro(post.title or slug, post.published_at or "1970-01-01T00:00:00Z")
 
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        intro_wav = tmp_path / "intro.wav"
-        body_wav = tmp_path / "body.wav"
-        synthesize_text_to_wav(provider, intro, intro_wav)
-        synthesize_text_to_wav(provider, post.text, body_wav)
-
-        audio_parts = [intro_wav, body_wav]
-        if SPOKEN_OUTRO:
-            outro_wav = tmp_path / "outro.wav"
-            synthesize_outro_to_wav(provider, outro_wav)
-            audio_parts.append(outro_wav)
-
-        duration = merge_audio_parts(
-            audio_parts,
-            out_path,
-            title=post.title or slug,
-            track=post.episode_in_season,
+    chunked = getattr(provider, "name", None) != "styletts2" and (
+        chunk_qa_enabled(provider) or chunk_store is not None or should_stop is not None
+    )
+    if chunked:
+        # Previews write no catalog or QA-directory state; their report sits beside them.
+        report_path = (
+            QA_TRANSCRIPTS_DIR / f"{slug}.qa.json"
+            if update_catalog
+            else out_path.with_suffix(".qa.json")
         )
-        try:
-            validate_audio_duration(post, duration)
-        except RuntimeError:
-            out_path.unlink(missing_ok=True)
-            raise
+        duration = _render_episode(
+            post,
+            slug,
+            provider,
+            intro,
+            out_path,
+            report_path=report_path,
+            chunk_store=chunk_store,
+            should_stop=should_stop,
+        )
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            intro_wav = tmp_path / "intro.wav"
+            body_wav = tmp_path / "body.wav"
+            synthesize_text_to_wav(provider, intro, intro_wav)
+            synthesize_text_to_wav(provider, post.text, body_wav)
+
+            audio_parts = [intro_wav, body_wav]
+            if SPOKEN_OUTRO:
+                outro_wav = tmp_path / "outro.wav"
+                synthesize_outro_to_wav(provider, outro_wav)
+                audio_parts.append(outro_wav)
+
+            duration = merge_audio_parts(
+                audio_parts,
+                out_path,
+                title=post.title or slug,
+                track=post.episode_in_season,
+            )
+            try:
+                validate_audio_duration(post, duration)
+            except RuntimeError:
+                out_path.unlink(missing_ok=True)
+                raise
 
     if update_catalog:
         catalog.update_post(
@@ -235,6 +534,9 @@ def synthesize_post(
             audio_status="done",
             audio_error=None,
             duration_sec=duration,
+            voice_profile=(
+                VOICE_PROFILE if getattr(provider, "name", None) == "chatterbox" else None
+            ),
         )
     return out_path
 

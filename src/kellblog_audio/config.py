@@ -107,20 +107,22 @@ CHATTERBOX_MAX_CHUNK_CHARS = int(
 )
 MAX_AUDIO_BODY_WPM = float(os.environ.get("KELLBLOG_MAX_AUDIO_BODY_WPM", "230"))
 SHORT_SOURCE_WORDS = int(os.environ.get("KELLBLOG_SHORT_SOURCE_WORDS", "80"))
-# Off by default so bulk GHA shards stay fast; enable for quality re-runs.
-CHUNK_LOOP_RETRY_ENABLED = os.environ.get("KELLBLOG_CHUNK_LOOP_RETRY", "0") not in {
-    "0",
-    "false",
-    "False",
-    "no",
-    "NO",
-}
-CHUNK_LOOP_MAX_ATTEMPTS = int(os.environ.get("KELLBLOG_CHUNK_LOOP_MAX_ATTEMPTS", "3"))
+# Transcribe every Chatterbox chunk and re-render the bad ones. On by default;
+# KELLBLOG_CHUNK_QA=0 (or the older KELLBLOG_CHUNK_LOOP_RETRY=0) turns it off.
+CHUNK_QA_ENABLED = os.environ.get(
+    "KELLBLOG_CHUNK_QA", os.environ.get("KELLBLOG_CHUNK_LOOP_RETRY", "1")
+) not in {"0", "false", "False", "no", "NO"}
+CHUNK_QA_MAX_ATTEMPTS = int(os.environ.get("KELLBLOG_CHUNK_QA_MAX_ATTEMPTS", "5"))
+EPISODE_QA_ROUNDS = int(os.environ.get("KELLBLOG_EPISODE_QA_ROUNDS", "2"))
+# whisper-cli is used when it and this model file exist; otherwise pywhispercpp (the
+# `qa` extra), which downloads WHISPER_MODEL_NAME on first use.
 WHISPER_CLI = os.environ.get("KELLBLOG_WHISPER_CLI", "whisper-cli")
 WHISPER_MODEL = os.environ.get(
     "KELLBLOG_WHISPER_MODEL",
     str(Path.home() / "Library/Application Support/pywhispercpp/models/ggml-small.en-q8_0.bin"),
 )
+WHISPER_MODEL_NAME = os.environ.get("KELLBLOG_WHISPER_MODEL_NAME", "small.en-q8_0")
+WHISPER_THREADS = int(os.environ.get("KELLBLOG_WHISPER_THREADS", "4"))
 INGEST_RATE_LIMIT = 3.0  # requests per second max
 
 
