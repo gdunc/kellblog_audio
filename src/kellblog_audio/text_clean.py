@@ -185,6 +185,10 @@ def speakable(text: str) -> str:
         r"\1,\2\3 dollars",
         text,
     )
+    # Older cleaning also read subtraction as a range: "372,300 to 120,000 = 252,300".
+    number = r"\d[\d,]*(?:\.\d+)?"
+    text = re.sub(rf"(?<![\w.,])({number}) to ({number})(?= (?:=|equals) )", r"\1 minus \2", text)
+    text = re.sub(rf"(= {number} \+ {number}) to (?={number})", r"\1 minus ", text)
     text = "\n".join(
         _FORMULA_MINUS.sub(" minus ", line) if "=" in line else line for line in text.split("\n")
     )
