@@ -175,6 +175,10 @@ def speakable(text: str) -> str:
 
     Works on stored catalog text (already through clean_for_tts) and is safe to repeat.
     """
+    # Dividers such as "# # #": the voice babbles ("one one") when asked to read one.
+    text = re.sub(r"[ \t]*#(?:[ \t]*#){2,}", "\n", text)
+    text = re.sub(r"^[^\w\n]+$", "", text, flags=re.M)
+    text = re.sub(r"(Notes follow\.)\s+(?:Foot)?[Nn]otes:?[ \t]*\n\s*", r"\1\n\n", text)
     # Older cleaning turned "$9,000" into "9 dollars,000".
     text = re.sub(
         r"\b(\d{1,3}) dollars?,(\d{3}(?:,\d{3})*(?:\.\d+)?)\b( (?:thousand|million|billion))?",

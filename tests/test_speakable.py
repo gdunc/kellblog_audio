@@ -86,3 +86,15 @@ def test_mp3_is_levelled_to_the_show_loudness(tmp_path):
     )
     wav_to_mp3(wav, tmp_path / "out.mp3", title="t")
     assert _lufs(tmp_path / "out.mp3") == pytest.approx(-18, abs=1)
+
+
+@pytest.mark.parametrize("divider", ["# # #", "* * *", "***", "---", "#"])
+def test_divider_lines_are_not_read(divider):
+    assert chunk_text(f"The end.\n\n{divider}\n\nNotes follow.", max_chars=350) == [
+        "The end.\n\nNotes follow."
+    ]
+
+
+def test_notes_heading_is_not_said_twice():
+    assert speakable("Notes follow.\n\nNotes\n\nThis model") == "Notes follow.\n\nThis model"
+    assert speakable("Notes follow.\n\nNotes on this") == "Notes follow.\n\nNotes on this"
