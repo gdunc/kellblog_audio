@@ -5,6 +5,7 @@ from kellblog_audio.qa import analyze_transcript
 
 
 def test_ensure_local_whisper_ready_requires_installed_cli(monkeypatch):
+    monkeypatch.setattr(qa.importlib.util, "find_spec", lambda _name: None)
     monkeypatch.setattr(qa.shutil, "which", lambda _cmd: None)
 
     with pytest.raises(RuntimeError, match="Local Whisper CLI not found"):
@@ -12,6 +13,7 @@ def test_ensure_local_whisper_ready_requires_installed_cli(monkeypatch):
 
 
 def test_ensure_local_whisper_ready_requires_existing_model(tmp_path, monkeypatch):
+    monkeypatch.setattr(qa.importlib.util, "find_spec", lambda _name: None)
     monkeypatch.setattr(qa.shutil, "which", lambda _cmd: "/usr/local/bin/whisper-cli")
     monkeypatch.setattr(qa, "WHISPER_MODEL", str(tmp_path / "missing-model.bin"))
 

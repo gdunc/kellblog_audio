@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import html
-import json
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -57,9 +56,9 @@ def concern_reasons(data: dict[str, Any] | None) -> list[str]:
     return reasons
 
 
-def _feed_eligible(slug: str, qa_dir: Path) -> bool:
+def _feed_eligible(post: PostRow, qa_dir: Path) -> bool:
     """Same rule as the feed: a missing QA report is fine, a failing one is not."""
-    report = read_qa_report(slug, output_dir=qa_dir)
+    report = read_qa_report(post.slug, output_dir=qa_dir, post=post)
     return report is None or report_accepted(report)
 
 
@@ -73,9 +72,9 @@ def collect_review_items(
     for post in catalog.list_by_filter(audio_status="done"):
         if not post.audio_path:
             continue
-        if require_qa and not _feed_eligible(post.slug, qa_dir):
+        if require_qa and not _feed_eligible(post, qa_dir):
             continue
-        qa = _read_qa(qa_dir / f"{post.slug}.qa.json")
+        qa = read_qa_report(post.slug, output_dir=qa_dir, post=post)
         items.append(ReviewItem(post=post, qa=qa, concerns=concern_reasons(qa)))
     return items
 
@@ -523,13 +522,6 @@ def _css() -> str:
       .subscribe { padding: 14px 12px; }
     }
     """
-
-
-def _read_qa(path: Path) -> dict[str, Any] | None:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return None
 
 
 def _remove_stale_feedback_redirect(output_dir: Path) -> None:

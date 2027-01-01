@@ -17,7 +17,7 @@ class BakeoffVariant:
 
 # Curated variants: multiple voices per engine for side-by-side comparison.
 BAKEOFF_VARIANTS: tuple[BakeoffVariant, ...] = (
-    # Chatterbox — single built-in voice; exaggeration changes delivery
+    # Chatterbox — built-in voice variants, plus one voice-cloned female (LJSpeech)
     BakeoffVariant(
         "chatterbox",
         "builtin-0.4",
@@ -50,6 +50,14 @@ BAKEOFF_VARIANTS: tuple[BakeoffVariant, ...] = (
         "LibriVox ref #3",
         "Alternate LibriVox reader",
         reference_url="https://styletts2.github.io/wavs/LJSpeech/OOD/GT/00003.wav",
+    ),
+    BakeoffVariant(
+        "chatterbox",
+        "ljspeech-female",
+        "LJSpeech female (cloned)",
+        "Voice-cloned from LJSpeech 00001 — public-domain female reader",
+        reference_url="https://styletts2.github.io/wavs/LJSpeech/OOD/GT/00001.wav",
+        exaggeration=0.4,
     ),
 )
 

@@ -790,6 +790,9 @@ dev = [
 piper = [
     { name = "piper-tts" },
 ]
+qa = [
+    { name = "pywhispercpp" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -805,6 +808,7 @@ requires-dist = [
     { name = "piper-tts", marker = "extra == 'piper'", specifier = ">=1.2.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
+    { name = "pywhispercpp", marker = "extra == 'qa'", specifier = ">=1.5.3" },
     { name = "readability-lxml", specifier = ">=0.8" },
     { name = "rich", specifier = ">=13.7" },
     { name = "setuptools", marker = "extra == 'chatterbox'", specifier = "<82" },
@@ -812,7 +816,7 @@ requires-dist = [
     { name = "soundfile", specifier = ">=0.12" },
     { name = "typer", specifier = ">=0.12" },
 ]
-provides-extras = ["chatterbox", "piper", "compare", "dev"]
+provides-extras = ["chatterbox", "piper", "compare", "dev", "qa"]
 
 [[package]]
 name = "lazy-importer"
@@ -1201,9 +1205,6 @@ wheels = [
 name = "nvidia-cufft-cu12"
 version = "11.2.1.3"
 source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "nvidia-nvjitlink-cu12" },
-]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/27/94/3266821f65b92b3138631e9c8e7fe1fb513804ac934485a8d05776e1dd43/nvidia_cufft_cu12-11.2.1.3-py3-none-manylinux2014_x86_64.whl", hash = "sha256:f083fc24912aa410be21fa16d157fed2055dab1cc4b6934a0e03cba69eb242b9", size = 211459117, upload-time = "2024-04-03T20:57:40.402Z" },
 ]
@@ -1729,6 +1730,34 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/f5/b0/168030b0bfcc334cf09fa3313afdb888d892c8a0027324683d1de0ec277e/pytz-2026.6.tar.gz", hash = "sha256:3b0fc2727707663d6e517936f444fd8a8b240f1fc32f4bf7ee03274245945284", size = 318520, upload-time = "2026-10-29T09:05:47.011Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b6/25/564f3fc5b70c1398d706c51f2b1470d0ea0b1b2f96fee67877b6f5bdf3b6/pytz-2026.6-py2.py3-none-any.whl", hash = "sha256:7fed3fee8fd6bd4a2b7b75a8d56021d0624127bf69bd5691f115db929ac570b3", size = 506321, upload-time = "2026-10-29T09:05:45.14Z" },
+]
+
+[[package]]
+name = "pywhispercpp"
+version = "1.5.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+    { name = "platformdirs" },
+    { name = "requests" },
+    { name = "tqdm" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/da/12/d7a608a39bfce8838481288896e79cfc5510a9f3d6f8cb13959c2f149f75/pywhispercpp-1.5.3.tar.gz", hash = "sha256:0f87758e81e9e4d5232d483d58cec13fc3a431e0d1734131db9f9c1b2269c35d", size = 9758443, upload-time = "2026-12-26T06:08:14.685Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1b/12/16541be3d1228efeab200e6606887df0e7aae9e21f80390a8ee5e435b105/pywhispercpp-1.5.3-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:e9b579d34174a08a535a085ed6fa3ebcd906611a6a695f9425a7c3d94e832fef", size = 4106289, upload-time = "2026-12-26T06:06:58.779Z" },
+    { url = "https://files.pythonhosted.org/packages/58/a6/ce9158b7c4454dbc2d9418175b0fdacc1e20fef6fb1b9f8ff329c2a0abde/pywhispercpp-1.5.3-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:da2839ec21392d8fec4941942b5ddd680d117496702f9c21a93b6c5aa7bbff4a", size = 4181293, upload-time = "2026-12-26T06:07:00.365Z" },
+    { url = "https://files.pythonhosted.org/packages/9b/2c/d8a59f5cdb06709d93c2fadd0c5d5430d605f5cbca3cda3d1ef69d69850c/pywhispercpp-1.5.3-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9f6c0afbf00dcf6393d08176627b231d9fd191f9368cb28b5d00de15a4036561", size = 4668674, upload-time = "2026-12-26T06:07:01.734Z" },
+    { url = "https://files.pythonhosted.org/packages/ff/5c/c915018819c2925e2d65327d56f61795ea2394731265a5436516600dc876/pywhispercpp-1.5.3-cp311-cp311-musllinux_1_2_aarch64.whl", hash = "sha256:81fdf30e19b9508280abbacbafa64eca4eada758c6e723d1adb64871a7e50276", size = 4972487, upload-time = "2026-12-26T06:07:03.169Z" },
+    { url = "https://files.pythonhosted.org/packages/9e/0e/73ea2e3e010ed4f659a2e4e56f0269e61fc444458ac2594a0740181d3949/pywhispercpp-1.5.3-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:335008fe3721514977f1e11652344d57e82ecb865d3e9f5065f67f9a8aa436ae", size = 5449417, upload-time = "2026-12-26T06:07:04.474Z" },
+    { url = "https://files.pythonhosted.org/packages/c2/59/c1a7e865f542ee404b58e2069c2595869f07300856fa0e22ffb63bb3291b/pywhispercpp-1.5.3-cp311-cp311-win32.whl", hash = "sha256:cb522d4798598096687a1ba0e93c84577e9264a62afb133f7c3b61082af0e6aa", size = 1209703, upload-time = "2026-12-26T06:07:05.792Z" },
+    { url = "https://files.pythonhosted.org/packages/2f/b6/2007aa98c045cf4e59fccdb01a59562a96b1b4f45982db921feeb18e4ffb/pywhispercpp-1.5.3-cp311-cp311-win_amd64.whl", hash = "sha256:8ef91a727e4527380035fc36a85915e07383adf10a0ceb56292f82679667d9bb", size = 1374741, upload-time = "2026-12-26T06:07:07.041Z" },
+    { url = "https://files.pythonhosted.org/packages/29/46/03e3d3706e52a58ac34f19e345cd21bdae7a5afb642e318dd00c5bbea994/pywhispercpp-1.5.3-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:d8a07e170fe0668561e90fc4b969d6fe3860faa7906fe419c4ea581e46a543c0", size = 4107069, upload-time = "2026-12-26T06:07:08.764Z" },
+    { url = "https://files.pythonhosted.org/packages/f1/1c/6378de89f758bb3a37257cf7f9a1a7658efc2dc905a0b23f64bac72efe31/pywhispercpp-1.5.3-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:e23559f00d5c030065d08eb4fc392b423222ec82a701227bc943419e824c6d9c", size = 4181466, upload-time = "2026-12-26T06:07:09.932Z" },
+    { url = "https://files.pythonhosted.org/packages/53/37/454fa20c1131637a7ba33564b7560701a83317ef7d71ac834db5f7a6e1b4/pywhispercpp-1.5.3-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:8fd5d05aa4a95eee1900de239b2da04f8cdab1695323197c993c8dc9568fb024", size = 4670707, upload-time = "2026-12-26T06:07:11.212Z" },
+    { url = "https://files.pythonhosted.org/packages/2b/02/7a88a2ca2df526a46df18827fc44f6cea88369e3d613006cde8c915b25c7/pywhispercpp-1.5.3-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:17fc7dff5dc6cecb9462cc18c4beb708eec6af228bd65c04de6be8bf55ab9cc1", size = 4972255, upload-time = "2026-12-26T06:07:12.744Z" },
+    { url = "https://files.pythonhosted.org/packages/38/3e/b356a75362fbf161e4be4df67747b4c5cd46079deed0e26df5a8949ae2aa/pywhispercpp-1.5.3-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:7400eeca29c6eca192382eb9a2e0d0c6ba12609fd1075bd441400506c5d5b4ed", size = 5452310, upload-time = "2026-12-26T06:07:14.177Z" },
+    { url = "https://files.pythonhosted.org/packages/56/d4/d0f1a083477ddb587c470643325f793021a270c7eaf4aba07df31806453d/pywhispercpp-1.5.3-cp312-cp312-win32.whl", hash = "sha256:9200a9e3c8943b488584752392735cf6eae295f276d0de82a303e785135fda43", size = 1210391, upload-time = "2026-12-26T06:07:15.432Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/61/50e75e73562cea7de9b0b2d604bfd31c8c7112d807c3e034a83e13019242/pywhispercpp-1.5.3-cp312-cp312-win_amd64.whl", hash = "sha256:c37ab203fceaf88507118c87b83f623f5705270e8983f7eec50a4ff9e9fed4aa", size = 1376209, upload-time = "2026-12-26T06:07:16.444Z" },
 ]
 
 [[package]]

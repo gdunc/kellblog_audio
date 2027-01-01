@@ -155,7 +155,7 @@ def test_site_only_publish_skips_feed_and_qa_gate(tmp_path, monkeypatch):
     monkeypatch.setattr(
         publish_mod,
         "qa_report_passed",
-        lambda slug: False,
+        lambda slug, **_kw: False,
     )
     monkeypatch.setattr(
         catalog,
@@ -199,7 +199,7 @@ def test_r2_publish_still_fails_when_archive_has_almost_no_passing_qa(
     monkeypatch.setattr(
         publish_mod,
         "qa_report_passed",
-        lambda slug: slug == "passed-post",
+        lambda slug, **_kw: slug == "passed-post",
     )
 
     with pytest.raises(RuntimeError, match="QA restore looks empty"):

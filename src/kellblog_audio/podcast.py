@@ -33,13 +33,13 @@ from kellblog_audio.qa import read_qa_report, report_accepted
 from kellblog_audio.text_clean import excerpt_from_body, html_to_plain
 
 
-def _include_in_feed(slug: str, *, require_qa: bool, qa_dir: Path | None) -> bool:
+def _include_in_feed(post: PostRow, *, require_qa: bool, qa_dir: Path | None) -> bool:
     if not require_qa:
         return True
     report = (
-        read_qa_report(slug, output_dir=qa_dir)
+        read_qa_report(post.slug, output_dir=qa_dir, post=post)
         if qa_dir is not None
-        else read_qa_report(slug)
+        else read_qa_report(post.slug, post=post)
     )
     if report is None:
         return True
@@ -106,7 +106,7 @@ def build_feed(
         if p.audio_status == "done"
         and p.published_at
         and p.title
-        and _include_in_feed(p.slug, require_qa=require_qa, qa_dir=qa_dir)
+        and _include_in_feed(p, require_qa=require_qa, qa_dir=qa_dir)
     ]
     # Newest first in feed (podcast convention), by when the episode became available
     episodes.sort(key=lambda p: _release_iso(p), reverse=True)

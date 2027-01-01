@@ -27,6 +27,9 @@ compare = [
     "piper-tts>=1.2.0",
 ]
 dev = ["pytest>=8.0", "pytest-cov>=5.0", "pillow>=10.0"]
+qa = [
+    "pywhispercpp>=1.5.3",
+]
 
 [project.scripts]
 kellblog-audio = "kellblog_audio.cli:app"

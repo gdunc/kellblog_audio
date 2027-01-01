@@ -115,4 +115,7 @@ def test_paywalled_mp3s_are_deleted_from_r2(tmp_path):
     client = Client()
     removed = publish_mod._remove_paywalled_audio(cat, client)
     assert removed == ["now-paid"]
-    assert client.deleted == ["audio/2025/now-paid.mp3"]
+    assert client.deleted == [
+        "audio/2025/now-paid.mp3",
+        "archive/voice-v1/2025/now-paid.mp3",
+    ]

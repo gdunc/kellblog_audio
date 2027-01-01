@@ -43,19 +43,20 @@ The bake-off generates **multiple voices per engine** (see `bakeoff_voices.py`).
 
 Browse voices online (not your text): [Piper samples](https://rhasspy.github.io/piper-samples/), [Chatterbox](https://huggingface.co/ResembleAI/chatterbox), [StyleTTS2 demo](https://styletts2.github.io/).
 
-Default production voice: **Chatterbox** built-in voice, with the archive configured for its consistent voice profile.
+Default production voice: **Chatterbox** cloning the committed LJSpeech clip
+(`src/kellblog_audio/assets/voices/`, public domain), played at 1.15×.
 
-### Full backfill (default: distributed GitHub Actions)
+### Regenerate the archive (GitHub Actions)
 
-Use `.github/workflows/backfill-distributed.yml` for the archive run.
+`.github/workflows/backfill-distributed.yml` re-renders episodes in the current voice on
+free public runners. It stages audio first and changes the live podcast only with
+`publish=true`, archiving the originals so `rollback-backfill` can restore them.
 
-- `workflow_dispatch` defaults to `shard_count=72`, `qa_first=0`, all years, no local helper shards, and `auto_resume=1`.
-- The default path uses free public GitHub-hosted Ubuntu runners with **Chatterbox** on CPU.
-- `prepare` creates a run-scoped baseline catalog, shard jobs upload audio + manifests to R2, and `finalize` merges manifests and runs `publish --skip-audio` once.
-- If you already have local `done` episodes, first run `uv run kellblog-audio seed-backfill-baseline --run-id <run_id>`, then dispatch the workflow with `resume_run_id=<run_id>` so GitHub only continues the remaining work.
-- Optional `local_helper_shards` reserves one or more shard indexes for a Mac helper (for example `0`). After `prepare` finishes, copy its `run_id`, use a clean checkout/worktree of the same branch/commit on the Mac, restore the baseline catalog locally, and run exactly one reserved shard with the same `N`/optional `--year`, letting `synthesize --upload-r2` upload that shard's files.
-- The Mac helper machine must already have working local `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `R2_BUCKET` configured before running `restore-catalog` or `synthesize --upload-r2`.
-- During helper use, do **not** commit/push unrelated changes, and do **not** bulk-upload or publish unrelated pre-existing local audio. See [docs/BACKFILL.md](docs/BACKFILL.md).
+```bash
+gh workflow run backfill-distributed.yml -f years=2025-2026 -f publish=false
+```
+
+See [docs/BACKFILL.md](docs/BACKFILL.md).
 
 ### Full backfill (local fallback)
 
@@ -94,10 +95,10 @@ export KELLBLOG_AUDIO_PUBLIC_URL=https://kellblog.thisisgrant.com
 uv run kellblog-audio publish
 ```
 
-`publish` is QA-gated: every `done` episode must have a passing
-`output/transcribe/qa/<slug>.qa.json` artifact. Generate missing reports with
-`uv run kellblog-audio qa-audio --missing-only`; an R2 publish fails closed if
-any completed episode is missing or fails QA.
+Synthesis checks each episode with Whisper (`uv sync --extra chatterbox --extra qa`),
+regenerates bad chunks, and writes `output/transcribe/qa/<slug>.qa.json`. An episode with
+a failing report is held out of the feed unless it is waived (`qa-waive`). Publishing
+stops if most finished episodes have no passing report, which means the QA restore failed.
 
 ### Podcast directory submission (one-time, manual)
 
@@ -133,7 +134,9 @@ These power both `.github/workflows/sync-podcast.yml` and `.github/workflows/bac
 | `R2_BUCKET` | Bucket name |
 | `SLACK_WEBHOOK_URL_KELLBLOG` | Slack alerts (optional) |
 
-Repository variable: `KELLBLOG_AUDIO_PUBLIC_URL` (optional).
+Repository variables (optional): `KELLBLOG_AUDIO_PUBLIC_URL`,
+`KELLBLOG_APPLE_PODCASTS_ID`, `KELLBLOG_SPOTIFY_SHOW_ID`, `KELLBLOG_AMAZON_MUSIC_URL`,
+`KELLBLOG_IHEART_URL`.
 
 ## CLI commands
 
@@ -150,8 +153,9 @@ Repository variable: `KELLBLOG_AUDIO_PUBLIC_URL` (optional).
 | `kellblog-audio run-backfill` | ingest → synthesize → publish |
 | `kellblog-audio backup-catalog` | Push SQLite to R2 |
 | `kellblog-audio restore-catalog` | Pull latest SQLite from R2 |
-| `kellblog-audio create-backfill-baseline --run-id <id>` | Ingest + upload a run-scoped baseline catalog |
-| `kellblog-audio merge-shard-manifests --run-id <id> --manifest-dir <dir>` | Merge distributed shard results into one catalog |
+| `kellblog-audio finalize-backfill --run-id <id> [--publish] [--dry-run]` | Validate a regeneration run and optionally put it live |
+| `kellblog-audio rollback-backfill --run-id <id> [--dry-run]` | Restore what a published run replaced |
+| `kellblog-audio progress-backfill --run-id <id>` | Per-shard progress |
 
 ## Episode metadata
 
@@ -161,9 +165,13 @@ Repository variable: `KELLBLOG_AUDIO_PUBLIC_URL` (optional).
 - **Outro (spoken):** none
 - **Show notes footer:** includes [thisisgrant.com](https://thisisgrant.com)
 
-## Voice cloning later
+## Voice
 
-Set `KELLBLOG_TTS_PROVIDER=chatterbox` and provide a reference WAV in config (see `tts.py`). Re-synthesize with `kellblog-audio synthesize --force`. No RSS schema changes.
+Chatterbox clones a reference clip. The default is committed in the repo; override it with
+`KELLBLOG_CHATTERBOX_VOICE_WAV` (a local WAV or URL; empty = built-in voice). Bump
+`VOICE_PROFILE` in `config.py` when the voice changes: a regeneration run redoes every
+episode with a different profile. Also change `ARCHIVE_PREFIX` in `publish.py` then, so the
+new run keeps its own copy of what it replaces.
 
 ## Hosting cost
 

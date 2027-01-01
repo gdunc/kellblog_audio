@@ -47,14 +47,26 @@ TTS_PROVIDER = os.environ.get("KELLBLOG_TTS_PROVIDER", "chatterbox")
 CHATTERBOX_EXAGGERATION = float(os.environ.get("KELLBLOG_CHATTERBOX_EXAGGERATION", "0.4"))
 # Torch device for Chatterbox: auto | mps | cpu | cuda (auto prefers MPS/CUDA when available)
 CHATTERBOX_DEVICE = os.environ.get("KELLBLOG_CHATTERBOX_DEVICE", "auto")
-# CFG weight for Chatterbox (Chatterbox default is 0.5; 0.0 crashes T3 — do not use).
-# GitHub's CPU runners need a lighter default for distributed backfill shards.
-_CHATTERBOX_DEFAULT_CFG_WEIGHT = "0.35" if os.environ.get("GITHUB_ACTIONS") == "true" else "0.5"
-CHATTERBOX_CFG_WEIGHT = float(
-    os.environ.get("KELLBLOG_CHATTERBOX_CFG_WEIGHT", _CHATTERBOX_DEFAULT_CFG_WEIGHT)
-)
+# CFG weight for Chatterbox (0.0 crashes T3 — do not use). Same value everywhere so the
+# voice sounds identical whether rendered locally or on GitHub runners.
+CHATTERBOX_CFG_WEIGHT = float(os.environ.get("KELLBLOG_CHATTERBOX_CFG_WEIGHT", "0.5"))
 PIPER_VOICE = os.environ.get("KELLBLOG_PIPER_VOICE", "en_US-lessac-medium")
 PIPER_VOICES_DIR = DATA_DIR / "piper_voices"
+
+# Chatterbox voice cloning: path or URL to a reference WAV. Defaults to the committed
+# show voice (LJSpeech, public domain); set to an empty string for the built-in voice.
+# URLs are downloaded into REFERENCE_VOICES_DIR on first use.
+DEFAULT_VOICE_WAV = ASSETS_DIR / "voices" / "ljspeech-00001.wav"
+CHATTERBOX_VOICE_WAV = os.environ.get("KELLBLOG_CHATTERBOX_VOICE_WAV", str(DEFAULT_VOICE_WAV))
+# Stamped on every episode. Bump it when the voice changes: episodes with a different
+# profile are the ones a regeneration run still has to do.
+VOICE_PROFILE = os.environ.get("KELLBLOG_VOICE_PROFILE", "ljspeech-v1")
+# Pitch-preserving speed-up applied once, at MP3 export (this voice reads slowly).
+AUDIO_TEMPO = float(os.environ.get("KELLBLOG_AUDIO_TEMPO", "1.15"))
+# Every MP3 is levelled to this. Matches the original episodes (measured at -18.2 LUFS),
+# so old and new ones sit at the same volume while the archive is being replaced.
+AUDIO_LUFS = float(os.environ.get("KELLBLOG_AUDIO_LUFS", "-18"))
+REFERENCE_VOICES_DIR = DATA_DIR / "reference_voices"
 
 # Posts that link to external audio only — skip TTS, include in feed with note
 DEFAULT_SKIP_SLUGS: frozenset[str] = frozenset(
@@ -91,25 +103,29 @@ ARTWORK_FILENAME = "show-artwork-2026-11.png"
 SHOW_EMAIL = os.environ.get("KELLBLOG_PODCAST_EMAIL", "grant@thisisgrant.com")
 
 MAX_CHUNK_CHARS = int(os.environ.get("KELLBLOG_MAX_CHUNK_CHARS", "1500"))
+# Chatterbox stops at 1,000 speech tokens (40s) per call and silently drops the rest.
+# The show voice reads ~12.3 chars/s, so 350 chars (~28s) leaves headroom.
 CHATTERBOX_MAX_CHUNK_CHARS = int(
-    os.environ.get("KELLBLOG_CHATTERBOX_MAX_CHUNK_CHARS", "600")
+    os.environ.get("KELLBLOG_CHATTERBOX_MAX_CHUNK_CHARS", "350")
 )
 MAX_AUDIO_BODY_WPM = float(os.environ.get("KELLBLOG_MAX_AUDIO_BODY_WPM", "230"))
 SHORT_SOURCE_WORDS = int(os.environ.get("KELLBLOG_SHORT_SOURCE_WORDS", "80"))
-# Off by default so bulk GHA shards stay fast; enable for quality re-runs.
-CHUNK_LOOP_RETRY_ENABLED = os.environ.get("KELLBLOG_CHUNK_LOOP_RETRY", "0") not in {
-    "0",
-    "false",
-    "False",
-    "no",
-    "NO",
-}
-CHUNK_LOOP_MAX_ATTEMPTS = int(os.environ.get("KELLBLOG_CHUNK_LOOP_MAX_ATTEMPTS", "3"))
+# Transcribe every Chatterbox chunk and re-render the bad ones. On by default;
+# KELLBLOG_CHUNK_QA=0 (or the older KELLBLOG_CHUNK_LOOP_RETRY=0) turns it off.
+CHUNK_QA_ENABLED = os.environ.get(
+    "KELLBLOG_CHUNK_QA", os.environ.get("KELLBLOG_CHUNK_LOOP_RETRY", "1")
+) not in {"0", "false", "False", "no", "NO"}
+CHUNK_QA_MAX_ATTEMPTS = int(os.environ.get("KELLBLOG_CHUNK_QA_MAX_ATTEMPTS", "5"))
+EPISODE_QA_ROUNDS = int(os.environ.get("KELLBLOG_EPISODE_QA_ROUNDS", "2"))
+# whisper-cli is used when it and this model file exist; otherwise pywhispercpp (the
+# `qa` extra), which downloads WHISPER_MODEL_NAME on first use.
 WHISPER_CLI = os.environ.get("KELLBLOG_WHISPER_CLI", "whisper-cli")
 WHISPER_MODEL = os.environ.get(
     "KELLBLOG_WHISPER_MODEL",
     str(Path.home() / "Library/Application Support/pywhispercpp/models/ggml-small.en-q8_0.bin"),
 )
+WHISPER_MODEL_NAME = os.environ.get("KELLBLOG_WHISPER_MODEL_NAME", "small.en-q8_0")
+WHISPER_THREADS = int(os.environ.get("KELLBLOG_WHISPER_THREADS", "4"))
 INGEST_RATE_LIMIT = 3.0  # requests per second max
 
 
