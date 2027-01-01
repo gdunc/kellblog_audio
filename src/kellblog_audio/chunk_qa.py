@@ -13,11 +13,14 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 
 from kellblog_audio.glossary import apply_glossary
+from kellblog_audio.text_clean import speakable
 
 # Chatterbox stops at 1,000 speech tokens (40s); a chunk this long was cut off.
 TRUNCATION_SEC = 39.5
 MISSING_RUN_LIMIT = 4
 INSERTED_RUN_LIMIT = 4
+# The voice sometimes babbles once its text runs out; nothing belongs there, so be stricter.
+TRAILING_RUN_LIMIT = 2
 
 _UNITS = {
     w: i
@@ -67,7 +70,7 @@ def normalize(text: str) -> list[str]:
     text = text.replace("\u2019", "'").replace("\u2018", "'")
     # The catalog text already carries the pronunciation respellings ("CAC" -> "cack",
     # "ARR" -> "A R R"); give the transcript the same ones.
-    text = apply_glossary(text).lower()
+    text = speakable(apply_glossary(text)).lower()
     text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
     text = re.sub(
         r"\$\s?(\d+(?:\.\d+)?)(?:\s*(thousand|million|billion|trillion|mm|bn|k|m|b|t)\b)?",
@@ -255,8 +258,9 @@ def compare_tokens(source: list[str], heard: list[str]) -> Comparison:
             result.issues.append(issue("missing", missing))
         if at_end and (not b or (ratio < 0.5 and (len(b) < len(a) or len(a) >= 3))):
             result.issues.append(issue("tail", len(a)))
-        if inserted >= INSERTED_RUN_LIMIT:
-            result.issues.append(issue("inserted", inserted))
+        trailing = not a and i1 == len(source) and len(b) >= TRAILING_RUN_LIMIT
+        if inserted >= INSERTED_RUN_LIMIT or trailing:
+            result.issues.append(issue("inserted", max(inserted, len(b) if trailing else 0)))
     return result
 
 

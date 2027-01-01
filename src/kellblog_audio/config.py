@@ -63,6 +63,9 @@ CHATTERBOX_VOICE_WAV = os.environ.get("KELLBLOG_CHATTERBOX_VOICE_WAV", str(DEFAU
 VOICE_PROFILE = os.environ.get("KELLBLOG_VOICE_PROFILE", "ljspeech-v1")
 # Pitch-preserving speed-up applied once, at MP3 export (this voice reads slowly).
 AUDIO_TEMPO = float(os.environ.get("KELLBLOG_AUDIO_TEMPO", "1.15"))
+# Every MP3 is levelled to this. Matches the original episodes (measured at -18.2 LUFS),
+# so old and new ones sit at the same volume while the archive is being replaced.
+AUDIO_LUFS = float(os.environ.get("KELLBLOG_AUDIO_LUFS", "-18"))
 REFERENCE_VOICES_DIR = DATA_DIR / "reference_voices"
 
 # Posts that link to external audio only — skip TTS, include in feed with note

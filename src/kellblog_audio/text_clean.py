@@ -165,6 +165,40 @@ def _verbalize_symbols(text: str) -> str:
     return text
 
 
+_FORMULA_MINUS = re.compile(
+    r"(?<=[\w)])[ \t]+-[ \t]+(?=\(?(?:\d|[A-Z]\b|(?:churn|upsell|subtracts)\b))"
+)
+
+
+def speakable(text: str) -> str:
+    """Write out symbols the voice drops or garbles: minus signs, formulas, "$9,000".
+
+    Works on stored catalog text (already through clean_for_tts) and is safe to repeat.
+    """
+    # Older cleaning turned "$9,000" into "9 dollars,000".
+    text = re.sub(
+        r"\b(\d{1,3}) dollars?,(\d{3}(?:,\d{3})*(?:\.\d+)?)\b( (?:thousand|million|billion))?",
+        r"\1,\2\3 dollars",
+        text,
+    )
+    text = "\n".join(
+        _FORMULA_MINUS.sub(" minus ", line) if "=" in line else line for line in text.split("\n")
+    )
+    text = re.sub(r"(?<![\w.\-)\]])-(?=\$?\.?\d)", "minus ", text)
+    text = re.sub(r"[ \t]*>=[ \t]*(?=\d)", " is at least ", text)
+    text = re.sub(r"[ \t]*<=[ \t]*(?=\d)", " is at most ", text)
+    text = re.sub(r"(?<=\w)[ \t]+>[ \t]*(?=\d)", " more than ", text)
+    text = re.sub(r"(?<=\()>[ \t]*(?=\d)", "more than ", text)
+    text = re.sub(r"(?<![=<>!])[ \t]*=[ \t]*(?![=>])", " equals ", text)
+    text = re.sub(r"(?<=[\w)])[ \t]+\*[ \t]+(?=[\w(])(?!and\b)|(?<=\d)\*(?=\d)", " times ", text)
+    text = re.sub(r"[ \t]*×[ \t]*", " times ", text)
+    text = re.sub(r"[ \t]*÷[ \t]*|[ \t]+slash[ \t]+(?=\()|(?<=\))[ \t]+slash[ \t]+", " divided by ", text)
+    text = re.sub(r"(?<=[\w)])[ \t]+\+[ \t]+(?=[\w(])|(?<=\d)\+(?=\d)", " plus ", text)
+    text = re.sub(r"(?<=\d)\+|(?<=percent)\+", " plus", text)
+    text = re.sub(r"~[ \t]*(?=\d)", "roughly ", text)
+    return text
+
+
 def _repair_legacy_import_artifacts(text: str) -> str:
     """Fix obvious old-post import artifacts that read badly in audio."""
     text = re.sub(r"\b([A-Za-z]+)'\s+([A-Za-z])", r"\1'\2", text)

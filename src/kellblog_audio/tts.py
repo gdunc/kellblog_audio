@@ -15,6 +15,7 @@ from typing import Iterator
 
 from kellblog_audio import chunk_qa
 from kellblog_audio.config import (
+    AUDIO_LUFS,
     AUDIO_TEMPO,
     CHATTERBOX_CFG_WEIGHT,
     CHATTERBOX_MAX_CHUNK_CHARS,
@@ -30,6 +31,7 @@ from kellblog_audio.config import (
     ROOT,
     TTS_PROVIDER,
 )
+from kellblog_audio.text_clean import speakable
 
 
 def _resolve_torch_device(preference: str = "auto") -> str:
@@ -414,7 +416,7 @@ _EMBED_CODE = re.compile(r"\[/?(?:slideshare|scribd|vimeo|youtube)\b[^\]]*\]", r
 
 def chunk_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
     """Pack whole sentences into chunks; never cut a word to make one fit."""
-    text = _EMBED_CODE.sub("\n\n", text)
+    text = speakable(_EMBED_CODE.sub("\n\n", text))
     text = re.sub(r"\n[ \t]*\n\s*", "\n\n", text.strip())
     if not text:
         return [""]
@@ -602,6 +604,20 @@ def concat_wavs(wav_files: list[Path], out_wav: Path) -> None:
     list_file.unlink(missing_ok=True)
 
 
+def _measure_lufs(path: Path) -> float | None:
+    """Integrated loudness, or None for silence or audio too short to measure."""
+    log = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
+         "-af", "ebur128", "-f", "null", "-"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stderr
+    match = re.search(r"Integrated loudness:\s+I:\s+(-?[\d.]+) LUFS", log)
+    value = float(match.group(1)) if match else -70.0
+    return value if value > -69 else None
+
+
 def wav_to_mp3(
     wav_path: Path,
     mp3_path: Path,
@@ -628,7 +644,12 @@ def wav_to_mp3(
         meta.extend(["-metadata", f"track={track}"])
 
     tempo = AUDIO_TEMPO if tempo is None else tempo
-    speed = ["-filter:a", f"atempo={tempo:g}"] if abs(tempo - 1.0) > 1e-6 else []
+    filters = [f"atempo={tempo:g}"] if abs(tempo - 1.0) > 1e-6 else []
+    loudness = _measure_lufs(wav_path)
+    if loudness is not None:
+        # One steady gain, with only the peaks limited (0.84 is -1.5 dBFS).
+        filters += [f"volume={AUDIO_LUFS - loudness:.2f}dB", "alimiter=limit=0.84:level=false"]
+    audio_filter = ["-filter:a", ",".join(filters)] if filters else []
 
     subprocess.run(
         [
@@ -636,7 +657,7 @@ def wav_to_mp3(
             "-y",
             "-i",
             str(wav_path),
-            *speed,
+            *audio_filter,
             "-ac",
             "1",
             "-ar",

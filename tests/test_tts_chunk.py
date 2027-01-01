@@ -196,6 +196,7 @@ def test_tempo_is_applied_at_mp3_export_only(tmp_path, monkeypatch, tempo, expec
     commands: list[list[str]] = []
     monkeypatch.setattr(tts.subprocess, "run", lambda cmd, **_k: commands.append(cmd))
     monkeypatch.setattr(tts, "probe_duration", lambda _p: 1)
+    monkeypatch.setattr(tts, "_measure_lufs", lambda _p: None)
     monkeypatch.setattr(tts, "AUDIO_TEMPO", tempo)
 
     tts.merge_audio_parts([tmp_path / "a.wav", tmp_path / "b.wav"], tmp_path / "o.mp3", title="t")
